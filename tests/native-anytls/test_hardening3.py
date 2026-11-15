@@ -36,7 +36,7 @@ echo 192.0.2.20''')
         noops = """fss_require_base_dns fss_require_shunt_lib ss_pre_stop stop_status
 remove_ss_trigger_job remove_ss_reboot_job restore_conf restart_dnsmasq flush_iptables
 flush_ipset kill_cron_job prepare_system resolv_server_ip load_module creat_ipset
-create_dnsmasq_conf add_white_black creat_vmess_json start_xray start_dns_x
+create_dnsmasq_conf add_white_black creat_vmess_json start_xray start_dns_x select_dns_runtime_plan
 get_proxy_server_ip load_iptables auto_start write_cron_job set_ss_reboot_job
 write_numbers finish_start ss_post_start check_status""".split()
         code = f'. "{ROOT}/fancyss/scripts/ss_runtime_nodes.sh"\n'
@@ -47,6 +47,7 @@ fss_get_current_node_id() {{ echo 10; }}
 proxy_is_listening() {{ return 0; }}
 shunt_hot_restart_eligible() {{ return 1; }}
 should_bootstrap_dns_before_proxy() {{ return 1; }}
+get_runtime_proxy_mode() {{ echo 1; }}
 echo_date() {{ echo "$*"; }}
 netstat() {{ echo "tcp 0 0 127.0.0.1:23456 0.0.0.0:* LISTEN 88/xray"; }}
 kill_process() {{ grep -qx pending "$FSS_ACTIVE_NODES_FILE" || return 1; touch "$FIXTURE_ROOT/stopped"; }}

@@ -61,6 +61,21 @@ echo "$pid" > "$FIXTURE_ROOT/dnsmasq-pid"
         self.assertEqual(self.run_script('sync').returncode,0)
         self.assertNotIn('server=/',self.rule.read_text())
 
+    def test_both_configured_airport_suffixes_are_forwarded(self):
+        (self.root / "suffixes").write_text("ctcxianyu.com\n525536.xyz\n")
+        self.nodes.write_text(json.dumps([
+            {"id": "1", "airport_identity": "other", "server": "node.ctcxianyu.com"},
+            {"id": "2", "airport_identity": "other", "server": "node.525536.xyz"},
+            {"id": "3", "airport_identity": "other", "server": "other525536.xyz"},
+            {"id": "4", "airport_identity": "other", "server": "node.ctcxianyu.com.invalid"},
+        ]))
+        result = self.run_script("sync")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            [line for line in self.rule.read_text().splitlines() if line.startswith("server=")],
+            ["server=/node.525536.xyz/127.0.0.1#6053", "server=/node.ctcxianyu.com/127.0.0.1#6053"],
+        )
+
     def test_deferred_rules_reload_before_system_dns_is_queried(self):
         ids = self.root/'ids'
         ids.write_text('1\n')

@@ -1550,14 +1550,14 @@ dbus_eset(){
 	fi
 }
 
-start_dns_x(){
+select_dns_runtime_plan() {
+	# Set the caller's dns_plan_runtime and special_dns_hint together.
 	fss_require_base_dns >/dev/null 2>&1 || true
 	set_default "ss_basic_dns_plan" "1"
 	set_default "ss_basic_dns_serverx" "0"
-	local runtime_mode="$(get_runtime_proxy_mode)"
-	local dns_plan_runtime="${ss_basic_dns_plan}"
+	dns_plan_runtime="${ss_basic_dns_plan}"
+	special_dns_hint=""
 	local special_smartdns_label=""
-	local special_dns_hint=""
 	if [ "${AIRPORT_DNS_CURRENT_MATCHED}" = "1" ] && [ "${AIRPORT_DNS_PREFERRED_PLAN}" = "smartdns" ];then
 		if [ "${ss_basic_dns_plan}" = "2" ]; then
 			special_dns_hint="ℹ️检测到机场【${AIRPORT_DNS_AIRPORT_LABEL:-${AIRPORT_DNS_AIRPORT_IDENTITY}}】需要专属节点DNS，当前使用smartdns方案。"
@@ -1576,6 +1576,13 @@ start_dns_x(){
 			dns_plan_runtime="2"
 		fi
 	fi
+}
+
+start_dns_x(){
+	local runtime_mode="$(get_runtime_proxy_mode)"
+	local dns_plan_runtime="${1:-}"
+	local special_dns_hint="${2:-}"
+	[ -n "${dns_plan_runtime}" ] || select_dns_runtime_plan
 	[ -n "${special_dns_hint}" ] && echo_date "${special_dns_hint}"
 	if ! dns_proxy_supports_udp;then
 		local trust_udp_fallback=""
@@ -4733,6 +4740,60 @@ creat_shunt_json() {
 	esac
 }
 
+shunt_xray_socks_pid() {
+	netstat -nlpt 2>/dev/null | awk '
+		$1 == "tcp" && $4 == "127.0.0.1:23456" && $6 == "LISTEN" && $7 ~ /^[0-9]+\/xray$/ {
+			sub(/\/xray$/, "", $7)
+			print $7
+			exit
+		}'
+}
+
+wait_for_shunt_xray_socks() {
+	local pid="$1" attempts=50
+	[ -n "${pid}" ] || return 1
+	while [ "${attempts}" -gt 0 ]; do
+		[ "$(shunt_xray_socks_pid)" = "${pid}" ] && return 0
+		usleep 100000
+		attempts=$((attempts - 1))
+	done
+	return 1
+}
+
+shunt_business_smartdns_pid() {
+	local sockets="" owner="" pid=""
+	sockets="$(netstat -lnp 2>/dev/null)" || return 1
+	owner="$(printf '%s\n' "${sockets}" | awk '
+		$1 ~ /^(tcp|udp)/ && $4 ~ /:7913$/ {
+			if (owner && owner != $NF) exit 1
+			owner = $NF
+		}
+		END { if (owner) print owner }
+	')" || return 1
+	[ -n "${owner}" ] || return 0
+	case "${owner}" in
+		[0-9]*/smartdns) pid="${owner%/smartdns}" ;;
+		*) return 1 ;;
+	esac
+	tr '\000' '\n' < "/proc/${pid}/cmdline" | grep -Fxq /tmp/smartdns_fancyss.conf || return 1
+	printf '%s\n' "${pid}"
+}
+
+stop_shunt_business_smartdns() {
+	local pid="" owner="" attempts=50
+	pid="$(shunt_business_smartdns_pid)" || return 1
+	[ -n "${pid}" ] || return 0
+	kill -TERM "${pid}" || return 1
+	while [ "${attempts}" -gt 0 ]; do
+		owner="$(shunt_business_smartdns_pid)" || return 1
+		[ -n "${owner}" ] || return 0
+		[ "${owner}" = "${pid}" ] || return 1
+		usleep 100000
+		attempts=$((attempts - 1))
+	done
+	return 1
+}
+
 start_xray() {
 	# tfo start
 	if [ "${LINUX_VER}" != "26" ]; then
@@ -4754,6 +4815,10 @@ start_xray() {
 		run_bg env "xray.location.asset=${xray_asset_dir}" /koolshare/bin/xray run -c /koolshare/ss/xray.json
 	else
 		run_bg /koolshare/bin/xray run -c /koolshare/ss/xray.json
+	fi
+	if [ "${1:-0}" = "1" ]; then
+		wait_for_shunt_xray_socks "$!"
+		return $?
 	fi
 	detect_running_status3 xray 23456 0 force
 }
@@ -7331,6 +7396,7 @@ retry_cold_dns() {
 apply_ss() {
 	local shunt_hot_restart="0"
 	local shunt_prev_xray_json=""
+	local shunt_prev_xray_pid=""
 	local stop_rc=0
 
 	fss_require_base_dns || return 1
@@ -7372,6 +7438,7 @@ apply_ss() {
 			cp -f /koolshare/ss/xray.json "${shunt_prev_xray_json}" >/dev/null 2>&1 || shunt_prev_xray_json=""
 			if [ -s "${shunt_prev_xray_json}" ]; then
 				shunt_hot_restart="1"
+				shunt_prev_xray_pid="$(shunt_xray_socks_pid)"
 				echo_date "[hot-reload] 检测到 xray 分流热重载已启用，将在新配置生成后判断是否可保留当前 xray 进程。"
 			fi
 		fi
@@ -7417,12 +7484,21 @@ apply_ss() {
 	fi
 
 	local bootstrap_dns_first="0"
+	local wait_for_shunt_socks="0"
+	local dns_plan_runtime="" special_dns_hint=""
+	select_dns_runtime_plan
+	if [ "$(get_runtime_proxy_mode)" = "7" ] && [ "${dns_plan_runtime}" = "2" ] && [ "${ss_basic_dns_serverx}" = "0" ]; then
+		wait_for_shunt_socks="1"
+	fi
 	if should_bootstrap_dns_before_proxy; then
 		bootstrap_dns_first="1"
+		# dnsmasq already has the independent airport forwarding rules.
 		restart_dnsmasq
-		start_dns_x
-		if ! refresh_current_node_server_ip_runtime; then
-			echo_date "节点服务器域名运行时解析失败，将继续启动代理主程序，并等待客户端后续自行解析。"
+		if [ "${wait_for_shunt_socks}" != "1" ]; then
+			start_dns_x "${dns_plan_runtime}" "${special_dns_hint}"
+			if ! refresh_current_node_server_ip_runtime; then
+				echo_date "节点服务器域名运行时解析失败，将继续启动代理主程序，并等待客户端后续自行解析。"
+			fi
 		fi
 	fi
 
@@ -7435,15 +7511,26 @@ apply_ss() {
 
 	# 开启代理主程序
 	if [ "${ss_basic_mode}" = "7" ]; then
-		if [ "${shunt_hot_restart}" = "1" ] && shunt_configs_equivalent "${shunt_prev_xray_json}" "/koolshare/ss/xray.json"; then
+		local xray_start_rc=0
+		if [ "${shunt_hot_restart}" = "1" ] &&
+			shunt_configs_equivalent "${shunt_prev_xray_json}" "/koolshare/ss/xray.json" &&
+			{ [ "${wait_for_shunt_socks}" != "1" ] || [ -n "${shunt_prev_xray_pid}" ]; }; then
 			echo_date "[hot-reload] 检测到 xray 配置未变化，保留当前 xray 进程并复用已有运行时统计。"
+			if [ "${wait_for_shunt_socks}" = "1" ]; then
+				wait_for_shunt_xray_socks "${shunt_prev_xray_pid}" || xray_start_rc=$?
+			fi
 		else
 			if [ "${shunt_hot_restart}" = "1" ]; then
 				echo_date "[hot-reload] 检测到 xray 配置已变化，回退为重启 xray 主进程。"
 				FSS_SKIP_XRAY_PORT_CLEANUP=""
 				kill_process || return 1
 			fi
-			start_xray
+			start_xray "${wait_for_shunt_socks}" || xray_start_rc=$?
+		fi
+		if [ "${xray_start_rc}" != "0" ]; then
+			echo_date "DNS_XRAY_SOCKS_NOT_READY：Xray 未就绪，无法启动业务 SmartDNS。"
+			close_in_five flag
+			return 1
 		fi
 	else
 		[ "${ss_basic_type}" == "0" ] && start_xray
@@ -7459,7 +7546,20 @@ apply_ss() {
 
 	if [ "${bootstrap_dns_first}" != "1" ]; then
 		restart_dnsmasq
-		start_dns_x
+	fi
+	if [ "${wait_for_shunt_socks}" = "1" ]; then
+		if ! stop_shunt_business_smartdns; then
+			echo_date "DNS_SMARTDNS_7913_BUSY：无法替换 7913 上的业务 SmartDNS。"
+			close_in_five flag
+			return 1
+		fi
+		echo_date "DNS_XRAY_SOCKS_READY：Xray 已就绪，启动业务 SmartDNS。"
+		start_dns_x "${dns_plan_runtime}" "${special_dns_hint}"
+		if [ "${bootstrap_dns_first}" = "1" ] && ! refresh_current_node_server_ip_runtime; then
+			echo_date "节点服务器域名运行时解析失败，将等待客户端后续自行解析。"
+		fi
+	elif [ "${bootstrap_dns_first}" != "1" ]; then
+		start_dns_x "${dns_plan_runtime}" "${special_dns_hint}"
 	fi
 
 	get_proxy_server_ip

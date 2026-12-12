@@ -1,9 +1,9 @@
 # Independent airport bootstrap DNS
 
-The maintained scripts replace the existing `/jffs/scripts/airport-node-dns*.sh`
-interfaces. The 6053 resolver remains independent of proxy/business DNS restarts.
-`ss_airport_dns_install.sh` adopts an existing configuration, infers the approved
-airport identity scope from existing forwarding rules, and installs the scripts.
+This migration retains the existing `/jffs/scripts/airport-node-dns*.sh` installation.
+The 6053 resolver remains independent of proxy and business DNS restarts. The original
+installer is archived at `121ae5a`. The new overlay supplies the runtime node reader
+and startup preflight. It does not provision a resolver on a fresh router.
 
 For the CTC provider, its DNS tutorial also defines `ctcxianyu.com` and
 `525536.xyz` as the node suffix scope. The installer adds the verified backup

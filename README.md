@@ -1,52 +1,32 @@
-# fancyss · AnyTLS 独立维护版
+# fancyss 家庭网络兼容补丁
 
-面向带软件中心的 ASUSWRT / Merlin 及兼容固件的路由器透明代理插件。由 `dowdah` 独立维护，基于 [hq450/fancyss](https://github.com/hq450/fancyss) 3.5.30，重点维护 AnyTLS 集成和离线打包。
+此分支以 [hq450/fancyss 3.6.4](https://github.com/hq450/fancyss/tree/c6e950dfdfc47dc3b0c4b0388f75ac209eca3b39) 的官方 `hnd_full` 包为基础，维护本地兼容补丁、迁移和验收工具。官方包、路由器配置和备份不入库。其他架构、Lite 包和其他版本尚未验收。
 
-**目前仅公开源码，暂未提供本维护版的公开安装包。** 已有本维护版离线包的用户，可按[选包说明](#机型与包型)核对设备平台和包型，再到软件中心[离线安装或升级](#安装与升级)。
+旧版 Go AnyTLS、跨平台打包和测试保留在本地标签 `archive/3.5.30-native-121ae5a` 及提交 `121ae5a`。保留的旧版[验收记录](doc/implementation/anytls-reliab1-post-deploy-brief.md)用于回溯，旧版并发策略不适用于官方 Zig 客户端。
 
-## 本维护版的改动
+## 使用
 
-- **AnyTLS 集成**。由插件管理 AnyTLS 客户端，配合 Xray 节点分流，改进服务重启、节点切换和路由回环处理。
-- **可选的 Wi-Fi Calling 直连**。在 Xray 分流模式下，可为使用 AnyTLS 默认节点时的 Wi-Fi Calling 流量配置直连规则。
+- [迁移记录和验收](docs/migration-3.6.4.md)
+- [备份和恢复](docs/rollback.md)
+- [升级和补丁重建](docs/upstream-update.md)
 
-插件也支持 SS、SSR、VMess、VLESS、Trojan、Hysteria2、自定义 Xray/V2Ray JSON，以及 `full` 包中的 NaïveProxy 和 TUIC。节点可手动添加、通过 URI 导入或在线订阅，支持 DNS 分流、访问控制和延迟检测。
+### Wi-Fi Calling
 
-## 机型与包型
+默认使用上游 UDP 分流。启用直连会将主 LAN 发往外部 IPv4 单播目标的 UDP 500 和 4500 交给普通路由，同端口 IPsec VPN 也会受影响。若海外 SIM 在家中 Wi-Fi 下不能注册或通话，可在路由器 SSH 中运行以下命令，立即恢复原来的直连例外。
 
-先在[上游 3.5.30 机型与固件参考](https://github.com/hq450/fancyss/blob/b19e82cb6a05e08990a96905353921819d44d134/README.md#支持机型固件)中按路由器型号和固件确认平台，再选包型。当前构建覆盖七个平台，实机兼容性按设备和固件分别验证。
+```sh
+/koolshare/scripts/f364-vowifi set lan
+/koolshare/scripts/f364-vowifi status
+```
 
-| 平台 | 安装包前缀 |
-| --- | --- |
-| `arm` | `fancyss_arm` |
-| `hnd` | `fancyss_hnd` |
-| `hnd_v8` | `fancyss_hnd_v8` |
-| `qca` | `fancyss_qca` |
-| `mtk` | `fancyss_mtk` |
-| `ipq32` | `fancyss_ipq32` |
-| `ipq64` | `fancyss_ipq64` |
+在手机上开启飞行模式，单独开启 Wi-Fi，检查运营商标志并试拨普通电话。计数增长只能证明规则命中。关闭直连使用 `/koolshare/scripts/f364-vowifi set off`。单设备模式示例为 `/koolshare/scripts/f364-vowifi set 02:00:00:00:00:01 198.51.100.0/24`，示例地址必须替换成实际值。配置保存在 `/jffs/configs/fancyss-vowifi-bypass.conf`，未配置时关闭。该补丁只对模式 7 的主 LAN 生效。
 
-- **`full`**：使用 AnyTLS、NaïveProxy 或 TUIC 时选此包型。
-- **`lite`**：无需上述协议时可选，节省 JFFS 空间。
+### 其他保留行为
 
-## 安装与升级
+- 独立 6053 服务继续使用现有受限配置。插件启动前检查目标节点，周期同步从活动 Xray 配置取得目标 ID。仅适用于已安装此服务的环境，详见 [引导解析说明](integrations/airport-node-dns/README.md)。
+- 沿用自定义分流。只将专用的录像 DIRECT 预设纳入可信解析集合，保留显式顶级域名后缀。录制端无需安装补丁。
+- 更新前核对补丁兼容性。官方整包更新会覆盖运行脚本。
 
-1. 用对应的 SHA-256 校验清单核对已有离线包，确认平台和包型。
-2. 在路由器软件中心选择**离线安装**或**手动安装**，上传匹配的本维护版安装包。升级插件或切换包型时也走这个入口。
+## 许可证
 
-带本维护版标记的安装会拦截上游插件自更新。节点订阅和规则更新仍通过插件内各自的入口操作。 [上游离线包](https://github.com/hq450/fancyss_history_package)属于上游版本，安装后会覆盖本维护版的 AnyTLS 改动。
-
-## 使用指南
-
-- [Wi-Fi Calling 直连](doc/guides/wifi-calling.md)
-- [TUIC 配置指南](doc/tuic_usage_on_fancyss.md)（`full`）
-- [NaïveProxy 配置实践](doc/naive_usage_on_fancyss.md)（`full`）
-
-## 开发
-
-Linux 环境具备完整的构建输入、规则编译器和 Go 模块缓存时，可以运行 `bash build.sh --offline`。缺少缓存的环境需等待替代构建输入。 [源码开发与发布说明](doc/source-only-development.md)
-
-## 来源与许可证
-
-原项目由 hq450 和上游贡献者开发。本维护版在上游 3.5.30 基础上修改了 AnyTLS 集成、Wi-Fi Calling 直连和打包流程。README 更新于 2026-11-07。
-
-本仓库按 [GNU GPL v3](LICENSE) 发布其覆盖的代码。第三方组件适用各自的许可证。 [AnyTLS 客户端第三方声明](tool/fss-anytls-client/NOTICE)
+沿用 [GPL v3](LICENSE)。第三方程序使用各自许可证。

@@ -46,3 +46,12 @@ __pycache__/
 !/binaries/**/Makefile
 !/binaries/**/*.c
 !/binaries/**/*.h
+
+# Private snapshots, relay output, logs and deployment evidence
+*.enc
+*.partial
+*.jsonl
+*.log
+*.tgz
+*.pem
+*.key

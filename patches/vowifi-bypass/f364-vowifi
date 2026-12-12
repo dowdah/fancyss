@@ -1,0 +1,71 @@
+#!/bin/sh
+# Rules are emitted to both full and incremental firewall builders.
+set -eu
+set -f
+umask 077
+cfg=/jffs/configs/fancyss-vowifi-bypass.conf
+validate() {
+    LC_ALL=C awk '
+    NF==0 {next}
+    ++n>1 {exit 1}
+    NF==1 && ($1=="lan" || $1=="off") {print $1; next}
+    NF!=2 {exit 1}
+    {
+        if (split($1,m,":")!=6 || m[1]!~/^[a-fA-F0-9][02468aAcCeE]$/ || $1=="00:00:00:00:00:00") exit 1
+        for (i=1;i<=6;i++) if(m[i]!~/^[a-fA-F0-9][a-fA-F0-9]$/) exit 1
+        if(split($2,c,"/")!=2 || c[2]!~/^[1-9][0-9]?$/ || c[2]>32 || split(c[1],a,".")!=4) exit 1
+        for(i=1;i<=4;i++) if(a[i]!~/^(0|[1-9][0-9]?[0-9]?)$/ || a[i]>255) exit 1
+        print tolower($1),$2
+    }
+    END {if (!n) print "off"}'
+}
+read_mode() {
+    if [ -f "$cfg" ]; then validate < "$cfg"; else echo off; fi
+}
+rule() {
+    [ "$(dbus get ss_basic_mode)" = 7 ] || return 0
+    [ "$1" != off ] || return 0
+    iface=$(nvram get lan_ifname)
+    case "$iface" in ''|*[!a-zA-Z0-9_.:-]*) return 1;; esac
+    if [ "$1" = lan ]; then
+        match="-m addrtype --dst-type UNICAST"
+    else
+        match="-m mac --mac-source ${1% *} -d ${1#* }"
+    fi
+    echo "-i $iface -p udp $match -m multiport --dports 500,4500 -m comment --comment fancyss-vowifi-bypass -j RETURN"
+}
+apply() {
+    args=$(rule "$1")
+    if [ -n "$args" ]; then
+        iptables -t mangle -C SHADOWSOCKS $args 2>/dev/null ||
+            iptables -t mangle -I SHADOWSOCKS 2 $args || return 1
+    fi
+}
+case "${1:-status}" in
+emit|apply)
+    mode=$(read_mode) || { logger -t fancyss 'invalid VoWiFi configuration'; exit 0; }
+    if [ "$1" = apply ]; then apply "$mode"; else
+        args=$(rule "$mode")
+        if [ -n "$args" ]; then echo "-A SHADOWSOCKS $args"; fi
+    fi;;
+set)
+    shift
+    [ "$#" -gt 0 ] || exit 2
+    new=$(printf '%s\n' "$*" | validate)
+    old=$(read_mode) || old=off
+    tmp="$cfg.new.$$"
+    trap 'rm -f "$tmp"' EXIT
+    echo "$new" > "$tmp"
+    apply "$new"
+    if [ "$new" != "$old" ]; then
+        args=$(rule "$old")
+        if [ -n "$args" ] && iptables -t mangle -C SHADOWSOCKS $args 2>/dev/null; then
+            iptables -t mangle -D SHADOWSOCKS $args
+        fi
+    fi
+    mv "$tmp" "$cfg";;
+status)
+    read_mode
+    iptables -t mangle -nvxL SHADOWSOCKS | awk '/fancyss-vowifi-bypass/{n++;hits+=$1} END{print "rules=" n+0,"packets=" hits+0}' ;;
+*) exit 2;;
+esac

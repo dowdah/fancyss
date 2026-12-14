@@ -40,9 +40,11 @@ class Upgrade(unittest.TestCase):
 
     def test_acl_order(self):
         core=(T/'ss/ssconfig.sh').read_text()
-        self.assertLess(core.index('acl.sh staged'),core.index('iptables -t nat -I PREROUTING',core.index('_start_iptables() {')))
+        self.assertIn('append_default_acl4',core)
         partial=(T/'scripts/ss_partial_apply.sh').read_text()
-        self.assertIn('acl.sh staged "$dir"',partial)
+        for code in (core,partial):
+            self.assertNotIn('/jffs/f366/',code)
+            self.assertNotIn('acl.sh staged',code)
         self.assertIn('f364-vowifi emit',partial)
         check=func((U/'acl.sh').read_text(),'check')
         for proto,port in [('tcp',0),('udp',0),('udp',443)]:
@@ -307,3 +309,15 @@ done
         with tempfile.TemporaryDirectory() as d:
             result=subprocess.run(['bash','-c',code],text=True,cwd=d,capture_output=True)
             self.assertEqual(result.returncode,0,result.stderr)
+            # Removing the last device must leave the normal all-host policy.
+            defaults=code.split('for bypass in off lan; do')[0]+'''
+get_acl_rule_indexes(){ :; }
+bypass=off
+acl_stage_family 4 || exit 8
+if grep -q -- '--mac-source' 4.*.new; then exit 9; fi
+grep -q -- '-j SHADOWSOCKS_SHU' 4.nat.new || exit 10
+grep -q -- '-g SHADOWSOCKS_SHU' 4.mangle.new || exit 11
+grep -q -- '-g SHADOWSOCKS_SHU' 4.filter.new || exit 12
+grep -q -- '-j DNAT' 4.nat.new || exit 13
+'''
+            subprocess.run(['bash','-c',defaults],cwd=d,check=True)

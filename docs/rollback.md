@@ -6,7 +6,7 @@
 
 ### 只取消热重载
 
-先确认没有在途试验或更新，在 fancyss 页面关闭 Xray 热重载并完整应用。保留所有正式分流。检查 LAN SSH、Mac 排除、三个出口和 SmartDNS。切勿在未清除临时测试规则时直接确认试验。
+先确认没有在途试验或更新，在 fancyss 页面关闭 Xray 热重载并完整应用。保留所有正式分流。检查当前管理连接、用户设置的 ACL、三个出口和 SmartDNS。切勿在未清除临时测试规则时直接确认试验。
 
 本次试验有独立的设备本地恢复点，位于 `/jffs/f366/hot/settings.enc`。密钥留在路由器上。试验守护活动时可以使用以下命令查询、恢复。恢复会覆盖试验开始后修改的分流字段。已确认或已恢复的试验不能再次调用此入口。
 
@@ -20,7 +20,7 @@ nohup /bin/sh trial.sh restore </dev/null >trial-recovery.log 2>&1 &
 
 ### 整包回到本次升级前的 3.6.4
 
-仅适用于原设备。该操作会覆盖之后新增的节点、订阅、ACL 和规则。先保存需要保留的后续变更，核对当前 MAC 与 LAN SSH 路径，排除尚在运行的配置试验及其他安装进程。切换前要重新检查磁盘、内存和恢复点。在路由器端使用明确的 `/bin/sh`，固件的 `/usr/sbin/sh` 指向另一程序。
+仅适用于原设备。该操作会覆盖之后新增的节点、订阅、ACL 和规则。先保存需要保留的后续变更，核对当前管理路径，排除尚在运行的配置试验及其他安装进程。切换前要重新检查磁盘、内存和恢复点。在路由器端使用明确的 `/bin/sh`，固件的 `/usr/sbin/sh` 指向另一程序。
 
 1. 在 LAN 验收机进入 `~/fancyss-366`，检查密文和上次停止标志，临时提供只读下载。用实际家庭 LAN 地址代入两个变量。不要绑定到公网接口。
 
@@ -37,7 +37,6 @@ python3 scripts/backup/vault.py "$PI_LAN_IP" "$ROUTER_LAN_IP" --read-only
 cd /jffs/f366
 /bin/sh guard.sh status
 /bin/sh trial.sh status
-/bin/sh acl.sh session
 df -k /jffs /data /tmp
 grep MemAvailable /proc/meminfo
 /bin/sh snapshot.sh drill
@@ -52,7 +51,7 @@ nohup /bin/sh guard.sh rollback </dev/null >manual.log 2>&1 &
 
 4. 使用新 SSH 会话确认 `/bin/sh /jffs/f366/guard.sh status` 返回 `restored`，确认 3.6.4、Xray、AnyTLS Zig、SmartDNS、6053、定时任务、ACL 和家庭 LAN。核对 3.6.4 旧版规则可能具有的录像域名重叠问题。关闭树莓派临时下载服务。若恢复失败，保留本地受限日志，先检查密文摘要、路由、空间及挂载点。
 
-新版守护只接受已固定 MAC 从 br0 管理。家庭 DHCP 地址改变时以当前 SSH 来源的 ARP 记录为准。换网卡或变更私有地址前先准备另一路管理，并在旧 MAC 仍可用时按实际网络重新核实 ACL。不能直接删除 `/jffs/f366`，运行中的完整和局部防火墙检查也依赖其中的 `acl.sh` 和 `device`。
+原升级守护的管理来源核验仅对应当时的 LAN 调试环境。后续已删除临时设备排除，当前插件运行不读取该设备摘要。回退到 3.6.4 会恢复快照当时的 ACL，恢复后应在页面按现行需求调整。保留恢复目录用于密文解密和应急恢复。
 
 ---
 # 回退至 3.5.30 独立维护版

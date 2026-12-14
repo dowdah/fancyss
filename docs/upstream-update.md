@@ -16,7 +16,9 @@ python3 -m unittest discover -s tests -v
 
 构建先检查 SHA-256、归档成员及原始文件清单，再在独立目录重建补丁和大小记录。生成的 `.cache/366/targets` 用于快照，`.cache/366/bundle` 是私有待验证目录。校验 `tools.sha256`、`payload.sha256` 和 `live.sha256`。由升级脚本抽取本次上游包的空间规划和原子替换函数，禁止执行原安装入口。预检只适用于当前十个二进制已在 /data 的布局，拒绝计划外删除、路径变更和空间不足。
 
-## 升级操作顺序
+## 本次升级操作记录
+
+以下操作记录保留当时 LAN 管理和临时设备排除的现场假设。后续升级按当时实际管理路径和用户选择的 ACL 做比较，允许设备列表为空。不要将旧设备身份核对插入运行脚本。
 
 1. 读取公开验收说明。通过 LAN SSH 交叉核对网卡 MAC、网关 ARP 和官方 ACL 模式 0。仅在路由器本地保存摘要。工作站只做 SSH 和代码处理。新建的私有目录权限 0700，临时配置、日志和密文 0600。
 2. 在 LAN 树莓派专属目录保留 `scripts/verify`、`scripts/backup/vault.py` 与 `scripts/upgrade` 的相对路径。用 `/bin/sh scripts/upgrade/probe.sh "$ROUTER_LAN_IP"` 采集基线，再用 `python3 scripts/backup/vault.py "$PI_LAN_IP" "$ROUTER_LAN_IP" --seconds 10800` 开启一次性加密备份服务。长时间观察前确认各采样进程仍在运行。

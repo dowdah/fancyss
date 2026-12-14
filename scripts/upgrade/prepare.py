@@ -41,13 +41,10 @@ def build(dst):
         bootstrap_dns_first=1
         xray_wait_pending=1
     elif '''+old[3:])
-    s = replace(s,'\n\tappend_default_acl4\n','\n\tappend_default_acl4\n\t/bin/sh /jffs/f366/acl.sh staged || return 1\n')
     write('ss/ssconfig.sh',s)
     s = (official/'scripts/ss_partial_apply.sh').read_text()
     line = '\thook="-p udp -j $prefix"'
     s = replace(s,line,'\tif [ "$family" = 4 ]; then /koolshare/scripts/f364-vowifi emit >> "$dir/4.mangle.new" || return 1; fi\n'+line)
-    line = 'for family in $families; do acl_stage_family "$family" || return 1; done'
-    s = replace(s,line,line+'\n\t/bin/sh /jffs/f366/acl.sh staged "$dir" || return 1')
     write('scripts/ss_partial_apply.sh',s)
     s = (official/'scripts/ss_node_shunt.sh').read_text()
     s = replace(s,'\t\tif (target == "" || target == "DIRECT" || target == "REJECT") next\n',patch('recording-routing/dns.awk'))

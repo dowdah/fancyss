@@ -5,7 +5,7 @@ import json
 import subprocess
 import tarfile
 root=Path(__file__).resolve().parents[2]
-lock=json.loads((root/'upstream.lock.json').read_text())
+lock=json.loads((root/'scripts/migration/upstream-364.lock.json').read_text())
 stage=root/'.cache/364'
 pkg=stage/Path(lock['package']).name
 digest=lambda p: hashlib.sha256(p.read_bytes()).hexdigest()

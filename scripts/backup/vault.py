@@ -40,6 +40,20 @@ class Vault(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_GET(self):
+        if self.path == '/health' and self.client_address[0] == options.router:
+            import subprocess
+            check=Path('scripts/verify/accept.py')
+            if not check.is_file():
+                return self.send_error(503)
+            result=subprocess.run(['python3',str(check)],stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL,timeout=5)
+            if result.returncode or not result.stdout.startswith(b'fresh_lan_samples_ok '):
+                return self.send_error(503)
+            stamp=int(result.stdout.split()[-1])
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(f'{stamp}\n'.encode())
+            return
         if not self.allowed() or not archive.is_file():
             return self.send_error(404)
         with archive.open('rb') as f:

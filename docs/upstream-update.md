@@ -1,6 +1,38 @@
 # 上游升级与补丁重建
 
-当前锁定 3.6.4 的 `hnd_full`。原始压缩包按提交和 SHA-256 校验，补丁按文件字节和唯一上下文核对。上游安装器、编译好的客户端与规则均来自该压缩包。独立维护分支不存储安装包。
+当前版本锁定在 3.6.6，包型为 ARMv7 HND Full。以下步骤只适用于本次 3.6.4 定制版升级。已完成的生产机不可重复切换。后续版本先复制新的版本锁和恢复目录，重新评估安装清单与配置字段。生产机不要直接点击在线更新，否则官方脚本会覆盖定制。
+
+## 准备与验证
+
+在仓库根目录使用 Python 3.12 以上、jq 和标准 Unix 工具。下载只用于获取构建输入。需要同时运行 3.6.4 历史回归时，先按下方历史步骤准备 3.6.4 的缓存。
+
+```sh
+mkdir -p .cache/366
+rev=$(jq -r .revision upstream.lock.json)
+curl -fLsS "https://raw.githubusercontent.com/hq450/fancyss/$rev/packages/fancyss_hnd_full.tar.gz" -o .cache/366/fancyss_hnd_full.tar.gz
+python3 scripts/upgrade/prepare.py
+python3 -m unittest discover -s tests -v
+```
+
+构建先检查 SHA-256、归档成员及原始文件清单，再在独立目录重建补丁和大小记录。生成的 `.cache/366/targets` 用于快照，`.cache/366/bundle` 是私有待验证目录。校验 `tools.sha256`、`payload.sha256` 和 `live.sha256`。由升级脚本抽取本次上游包的空间规划和原子替换函数，禁止执行原安装入口。预检只适用于当前十个二进制已在 /data 的布局，拒绝计划外删除、路径变更和空间不足。
+
+## 升级操作顺序
+
+1. 读取公开验收说明。通过 LAN SSH 交叉核对网卡 MAC、网关 ARP 和官方 ACL 模式 0。仅在路由器本地保存摘要。工作站只做 SSH 和代码处理。新建的私有目录权限 0700，临时配置、日志和密文 0600。
+2. 在 LAN 树莓派专属目录保留 `scripts/verify`、`scripts/backup/vault.py` 与 `scripts/upgrade` 的相对路径。用 `/bin/sh scripts/upgrade/probe.sh "$ROUTER_LAN_IP"` 采集基线，再用 `python3 scripts/backup/vault.py "$PI_LAN_IP" "$ROUTER_LAN_IP" --seconds 10800` 开启一次性加密备份服务。长时间观察前确认各采样进程仍在运行。
+3. 在路由器新建 /jffs/f366 和 /tmp/f366。将 acl、guard、identity、snapshot、ws、trial 脚本与 targets 放在持久目录。url 文件指向局域网备份机 18664 端口的 /baseline.enc。在持久目录执行 `/bin/sh acl.sh pin "$MAC_DIGEST"`。摘要取本机网卡小写冒号格式 MAC 加一个换行的 SHA-256。执行 `/bin/sh identity.sh >identity`，检查摘要非空。临时目录启动 sample.sh，输出写入 samples。记录至少十分钟的切换前样本，并另行标记备份、隔离测试和测速时段。
+4. 确认可用内存高于快照预算并至少有 100 MiB。在持久目录依序执行 `/bin/sh snapshot.sh capture`、`/bin/sh snapshot.sh drill`、`/bin/sh guard.sh drill`。检查独立下载、解密、权限、文件、链接和 ACL。核对超时演练完成，无其他守护运行。
+5. 将已校验 bundle 的内容放入临时目录。执行 `/bin/sh install.sh preflight` 两次，比较生成的 plan_actions.tsv。核对写入目标与剩余空间。使用新 node-tool 在私有目录生成三个出站的候选运行产物，核对除监听端口外的字段。用 isolate.sh 运行回环实验，由 LAN 树莓派发起候选测试，完成后让隔离实例退出。
+6. 再次核实版本、身份、配置、DNS、磁盘、内存、LAN 探测和第二条管理会话。在持久目录 `/bin/sh guard.sh arm`，在另一条 SSH 会话进入临时目录，使用 `nohup /bin/sh apply.sh >apply.log 2>&1 </dev/null &` 执行一次。通过 phase、守护及核心状态判断是否完成。进程提前退出时先查受限日志，禁止盲目重跑。
+7. 通过新的管理会话验证三轮 LAN 样本后按需 `/bin/sh /jffs/f366/guard.sh renew`。核对 110 项安装记录、进程、业务规则、ACL 和 LAN。使用 bench.sh 的 small、cancel、one、two 入口分开测速。关热重载执行一次完整插件重启，从 .200 逐秒检查 DNS，执行 `/bin/sh verify.sh 0`。至少观察 10 分钟后才能 commit。
+8. 在 /jffs/f366 用 trial.sh 的 save、arm、enable 分别保存和验证加密配置、启动配置守护、启用热重载。只用 test 11、test 5、test 3、test 11、test 11、test clear 切换临时域名。每步同步检查 .200 实际出口、Xray API、AnyTLS 和 DNS。reapply 验证复用，cold 验证完整重建。仅在已移除测试规则、配置摘要和最新 LAN 探测匹配时 renew 或 commit。试验失败按[恢复指南](rollback.md)处理。
+9. 最后一次生产变更后重新观察至少 30 分钟。使用 report.py 和 usage.awk 汇总，核对 .250 的自然上传和队列，确认两个守护均无 pending、临时开机入口已撤。关闭临时传输与采样，清除本次生成的私有暂存文件，保留加密恢复点和必要校验器。
+
+## 历史流程，仅供回溯
+
+以下记录对应旧分支 a9426d8。其构建器现在从 `scripts/migration/upstream-364.lock.json` 读取固定基线。不得在当前生产环境运行旧版切换和回退入口。
+
+此前锁定 3.6.4 的 `hnd_full`。原始压缩包按提交和 SHA-256 校验，补丁按文件字节和唯一上下文核对。上游安装器、编译好的客户端与规则均来自该压缩包。独立维护分支不存储安装包。
 
 ## 本地重建
 

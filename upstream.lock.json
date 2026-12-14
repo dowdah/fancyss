@@ -1,8 +1,8 @@
 {
-  "repository": "hq450/fancyss",
-  "revision": "c6e950dfdfc47dc3b0c4b0388f75ac209eca3b39",
-  "version": "3.6.4",
-  "package": "packages/fancyss_hnd_full.tar.gz",
-  "sha256": "e78eff46726f50062788a5fc14df41db55e234e0e2268cc6249f951d646a5166",
-  "legacy": "121ae5a47f8a36f58147a36f400d4219320167c2"
+    "repository": "hq450/fancyss",
+    "revision": "163f0eccb107fe582fc0ec9e88ad40f8d345c329",
+    "version": "3.6.6",
+    "package": "packages/fancyss_hnd_full.tar.gz",
+    "sha256": "339dd730bc960b06c34504ae380efbc5e060bc0d79d67966ddc01bf9b1cdc83e",
+    "legacy": "121ae5a47f8a36f58147a36f400d4219320167c2"
 }

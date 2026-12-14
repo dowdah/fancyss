@@ -1,12 +1,13 @@
 # fancyss 家庭网络兼容补丁
 
-此分支以 [hq450/fancyss 3.6.4](https://github.com/hq450/fancyss/tree/c6e950dfdfc47dc3b0c4b0388f75ac209eca3b39) 的官方 `hnd_full` 包为基础，维护本地兼容补丁、迁移和验收工具。官方包、路由器配置和备份不入库。其他架构、Lite 包和其他版本尚未验收。
+此分支以 [hq450/fancyss 3.6.6](https://github.com/hq450/fancyss/tree/163f0eccb107fe582fc0ec9e88ad40f8d345c329) 的官方 `hnd_full` 包为基础，维护本地兼容补丁、迁移和验收工具。官方包、路由器配置和备份不入库。其他架构、Lite 包和其他版本尚未验收。
 
 旧版 Go AnyTLS、跨平台打包和测试保留在本地标签 `archive/3.5.30-native-121ae5a` 及提交 `121ae5a`。保留的旧版[验收记录](doc/implementation/anytls-reliab1-post-deploy-brief.md)用于回溯，旧版并发策略不适用于官方 Zig 客户端。
 
 ## 使用
 
-- [迁移记录和验收](docs/migration-3.6.4.md)
+- [3.6.6 升级和验收](docs/upgrade-3.6.6.md)
+- [历史迁移记录和验收](docs/migration-3.6.4.md)
 - [备份和恢复](docs/rollback.md)
 - [升级和补丁重建](docs/upstream-update.md)
 
@@ -24,7 +25,8 @@
 ### 其他保留行为
 
 - 独立 6053 服务继续使用现有受限配置。插件启动前检查目标节点，周期同步从活动 Xray 配置取得目标 ID。仅适用于已安装此服务的环境，详见 [引导解析说明](integrations/airport-node-dns/README.md)。
-- 沿用自定义分流。只将专用的录像 DIRECT 预设纳入可信解析集合，保留显式顶级域名后缀。录制端无需安装补丁。
+- 沿用自定义分流。只将专用的录像 DIRECT 预设纳入可信解析集合，保留显式顶级域名后缀。仅在录像 DIRECT 与内置代理规则同时存在时，将录像域名规则排到内置代理域名之前。录制端无需安装补丁。
+- 保留本机 MAC 的官方 ACL。完整和局部防火墙加载均依赖路由器受限目录中的设备摘要与校验器。换网卡前核对 ACL 和摘要，勿删除恢复目录。
 - 更新前核对补丁兼容性。官方整包更新会覆盖运行脚本。
 
 ## 许可证

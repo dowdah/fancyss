@@ -3,14 +3,14 @@
 set -e
 umask 077
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin:/koolshare/bin
-T=/tmp/f366
-R=/jffs/f366
+T=/tmp/f368
+R=/jffs/f368
 DIR=$T/shadowsocks
 P=$T/plan
 cd "$DIR"
-[ "$(cat .valid):$(cat ss/version)" = hnd:3.6.6 ]
+[ "$(cat .valid):$(cat ss/version)" = hnd:3.6.8 ]
 [ "$(dbus get ss_basic_pkg_arch):$(dbus get ss_basic_pkg_type)" = hnd:full ]
-[ "$(dbus get ss_basic_version_local):$(dbus get fss_data_schema)" = 3.6.4:2 ]
+[ "$(dbus get ss_basic_version_local):$(dbus get fss_data_schema)" = 3.6.6:2 ]
 sha256sum -c "$T/payload.sha256" >"$T/pkg.result"
 . "$T/functions.sh"
 jf=$(mount | awk '$3=="/jffs"{print $5;exit}')
@@ -80,8 +80,8 @@ install)
     mv "$receipt.new" "$receipt"
     sync
     (cd /koolshare && sha256sum -c "$T/live.sha256") >"$T/deployed"
-    dbus set ss_basic_version_local=3.6.6
-    dbus set softcenter_module_shadowsocks_version=3.6.6
+    dbus set ss_basic_version_local=3.6.8
+    dbus set softcenter_module_shadowsocks_version=3.6.8
     /bin/sh "$R/ws.sh"
     ;;
 *) exit 2 ;;

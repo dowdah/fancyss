@@ -1,24 +1,37 @@
 # 上游升级与补丁重建
 
-当前版本锁定在 3.6.6，包型为 ARMv7 HND Full。以下步骤只适用于本次 3.6.4 定制版升级。已完成的生产机不可重复切换。后续版本先复制新的版本锁和恢复目录，重新评估安装清单与配置字段。生产机不要直接点击在线更新，否则官方脚本会覆盖定制。
+当前版本锁定在 3.6.8，包型为 ARMv7 HND Full。以下步骤适用于 3.6.8 同步准备及 3.6.6 定制版升级。升级工具脚本已重定向到 `/jffs/f368`、`/tmp/f368` 和 `/tmp/f368-private`。已完成的生产机不可重复切换；后续版本先复制新的版本锁和恢复目录，重新评估安装清单与配置字段。生产机不要直接点击在线更新，否则官方脚本会覆盖定制。
 
 ## 准备与验证
 
-在仓库根目录使用 Python 3.12 以上、jq 和标准 Unix 工具。下载只用于获取构建输入。需要同时运行 3.6.4 历史回归时，先按下方历史步骤准备 3.6.4 的缓存。
+在仓库根目录使用 Python 3.12 以上、jq 和标准 Unix 工具。下载只用于获取构建输入。3.6.8 包缓存在 `.cache/368`，旧 3.6.6 现场记录见 [3.6.6 升级记录](upgrade-3.6.6.md)。
 
 ```sh
-mkdir -p .cache/366
+mkdir -p .cache/368
 rev=$(jq -r .revision upstream.lock.json)
-curl -fLsS "https://raw.githubusercontent.com/hq450/fancyss/$rev/packages/fancyss_hnd_full.tar.gz" -o .cache/366/fancyss_hnd_full.tar.gz
+curl -fLsS "https://raw.githubusercontent.com/hq450/fancyss/$rev/packages/fancyss_hnd_full.tar.gz" -o .cache/368/fancyss_hnd_full.tar.gz
+python3 scripts/upgrade/payload.py
 python3 scripts/upgrade/prepare.py
 python3 -m unittest discover -s tests -v
 ```
 
-构建先检查 SHA-256、归档成员及原始文件清单，再在独立目录重建补丁和大小记录。生成的 `.cache/366/targets` 用于快照，`.cache/366/bundle` 是私有待验证目录。校验 `tools.sha256`、`payload.sha256` 和 `live.sha256`。由升级脚本抽取本次上游包的空间规划和原子替换函数，禁止执行原安装入口。预检只适用于当前十个二进制已在 /data 的布局，拒绝计划外删除、路径变更和空间不足。
+构建先检查 SHA-256、归档成员及原始文件清单，再在独立目录重建补丁和大小记录。生成的 `.cache/368/targets`（119 行）用于快照，`.cache/368/bundle` 是私有待验证目录。校验 `tools.sha256`、`payload.sha256` 和 `live.sha256`。由升级脚本抽取本次上游包的空间规划和原子替换函数，禁止执行原安装入口。预检只适用于当前十个二进制已在 /data 的布局，拒绝计划外删除、路径变更和空间不足。
 
-## 本次升级操作记录
+## 3.6.6→3.6.8 升级顺序（准备）
 
-以下操作记录保留当时 LAN 管理和临时设备排除的现场假设。后续升级按当时实际管理路径和用户选择的 ACL 做比较，允许设备列表为空。不要将旧设备身份核对插入运行脚本。
+1. 读取公开验收说明和 [3.6.8 同步准备与验收](upgrade-3.6.8.md)。保持生产在 3.6.6 时，通过 LAN SSH 核对来源：`SSH_CONNECTION` 的客户端地址应经 `br0` 路由，并在 `/proc/net/arp` 的 `br0` 项中存在 MAC。仅把该管理客户端网卡小写冒号格式 MAC 加换行的 SHA-256 留在路由器本地。
+2. 在工作站构建 `.cache/368/bundle` 并完成本地测试。按旧流程准备 LAN 备份机上的 `scripts/verify`、`scripts/backup/vault.py` 与 `scripts/upgrade`，采集基线并开启一次性加密备份服务。路由器新建独立的 `/jffs/f368` 与 `/tmp/f368`，保留原 `/jffs/f366` 恢复点不动。
+3. 将 `.cache/368/targets`、升级脚本、`ws.sh`、`identity.sh` 与 `url` 放入 `/jffs/f368`，在持久目录执行 `/bin/sh acl.sh pin "$MAC_DIGEST"` 和 `/bin/sh identity.sh >identity`，检查摘要非空。`acl.sh` 不再依赖 ACL 设备行；允许设备列表为空。临时目录启动 `sample.sh`，记录至少十分钟切换前样本并另标备份、隔离测试和测速时段。
+4. 确认可用内存和磁盘空间（演练至少 100 MiB）。在 `/jffs/f368` 依序执行 `/bin/sh snapshot.sh capture`、`/bin/sh snapshot.sh drill`、`/bin/sh guard.sh drill`，核对输出 `restore_verified` 与 `timeout_drill_ok`。3.6.8 新增 `bin/dns_cache_mgr`、`bin/timeout-zig`、`scripts/ss_chinadns_cache.sh`，均位于 JFFS；预计 `/jffs` 净增约 150 KiB、`/data` 约 27 KiB，以现场测量为准。`isutf8` 由官方安装脚本保留但不再列入清单。
+5. 将已校验 bundle 内容放入 `/tmp/f368/shadowsocks` 及工具文件。执行 `/bin/sh install.sh preflight` 两次，比较 `plan_actions.tsv`；应显示约 112 项安装记录（无熵设备跳过 haveged）、10 个 offload 二进制仍在 `/data`、无计划外删除。核对新增文件与剩余空间。用新 `sub-tool`、`node-tool`、`timeout-zig` 核对可执行，在隔离目录检查 6053 独立解析、三个出站、AnyTLS 端点与 SmartDNS 配置。
+6. 核实版本、身份、配置、DNS、磁盘、内存、LAN 探测和第二条管理会话。在 `/jffs/f368` 执行 `/bin/sh guard.sh arm`，在另一条 SSH 会话进入 `/tmp/f368`，使用 `nohup /bin/sh apply.sh >apply.log 2>&1 </dev/null &` 执行一次。通过 `phase`、守护及核心状态判断完成情况；提前退出时先查受限日志，禁止盲目重跑。
+7. 在启动日志核对 Xray 先于 SmartDNS 就绪（`F368_XRAY_READY`、`F368_SMARTDNS_READY`），并检查 `verify.sh 0`、`/tmp/etc/fss_hosts`、空 ACL 默认策略、VoWiFi 规则位置与录像规则顺序。通过新管理会话核对三轮 LAN 样本后按需 `/bin/sh /jffs/f368/guard.sh renew`，核对安装记录与进程身份。使用 `bench.sh` 的 small、cancel、one、two 入口分开测速。
+8. 在 `/jffs/f368` 用 `trial.sh` 的 save、arm、enable 分别保存配置快照、启动配置守护、启用热重载。按旧流程只使用临时测试域名执行 11→5→3→11→11→clear 切换，每步核对实际出口、Xray API、AnyTLS 和 DNS；试验失败按[恢复指南](rollback.md)处理。
+9. 保存 DNS 设置或使用 SmartDNS 快速应用后，逐秒核对 LAN DNS 无长时间等待，确认 `reload_dns_runtime` / `reload_smartdns_cache` 的 dnsmasq 重启与 53 监听核验生效。核对 `timeout-zig`、`dns_cache_mgr` 可执行和订阅隔离同步结果后，再决定是否提交长期变更。最后观察至少 30 分钟，清理临时文件并保留加密恢复点。
+
+## 3.6.4→3.6.6 操作记录（历史）
+
+以下操作记录保留当时 LAN 管理和临时设备排除的现场假设，仅供回溯；其中路径和版本针对 3.6.6 升级，不能直接用于 3.6.8。后续升级按当时实际管理路径和用户选择的 ACL 做比较，允许设备列表为空。不要将旧设备身份核对插入运行脚本。
 
 1. 读取公开验收说明。通过 LAN SSH 交叉核对网卡 MAC、网关 ARP 和官方 ACL 模式 0。仅在路由器本地保存摘要。工作站只做 SSH 和代码处理。新建的私有目录权限 0700，临时配置、日志和密文 0600。
 2. 在 LAN 树莓派专属目录保留 `scripts/verify`、`scripts/backup/vault.py` 与 `scripts/upgrade` 的相对路径。用 `/bin/sh scripts/upgrade/probe.sh "$ROUTER_LAN_IP"` 采集基线，再用 `python3 scripts/backup/vault.py "$PI_LAN_IP" "$ROUTER_LAN_IP" --seconds 10800` 开启一次性加密备份服务。长时间观察前确认各采样进程仍在运行。
@@ -56,6 +69,7 @@ python3 -m unittest discover -s tests -p 'test_*.py'
 - 独立 DNS 在停旧服务之前预检目标节点。运行身份取自实际 Xray 配置。若将来要移除 6053，需先独立验证官方专属 DNS 的冷启动、切换、订阅和故障恢复。
 - 录像分流继续使用现有 DIRECT 自定义预设，保留可信 DNS。不得使用宽泛的 Microsoft 直连覆盖 Graph 和登录域名。对显式顶级域名后缀保留兼容，裸单词仍拒绝。
 - 一次性迁移入口跳过无关固件清理、全目录二进制权限改写和已验证的 raw 密码猜测性转换。旧版由守护包装脚本停止，新版校验后单独启动。
+- 3.6.7+ 的同方案 DNS 热重载（`reload_dns_runtime`）和 SmartDNS 缓存快速应用（`reload_smartdns_cache`）在 SmartDNS 7913 重启后，使用与热重载相同的 dnsmasq 重启及 53 监听核验；其他情况保留上游 HUP 行为。
 
 ## 下一个版本
 

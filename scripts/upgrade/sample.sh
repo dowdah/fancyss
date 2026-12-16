@@ -1,6 +1,6 @@
 #!/bin/sh
 umask 077
-cd /tmp/f366 || exit 1
+cd /tmp/f368 || exit 1
 end=$(($(cut -d. -f1 /proc/uptime)+10800))
 while [ "$(cut -d. -f1 /proc/uptime)" -lt "$end" ] && [ ! -e end ]; do
     printf '%s %s %s' "$(date +%s)" "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" "$(cut -d' ' -f1 /proc/loadavg)"

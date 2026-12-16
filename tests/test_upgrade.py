@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 ROOT=Path(__file__).resolve().parents[1]
-B=ROOT/'.cache/366/bundle'
+B=ROOT/'.cache/368/bundle'
 T=B/'shadowsocks'
 U=ROOT/'scripts/upgrade'
 
@@ -28,7 +28,8 @@ class Upgrade(unittest.TestCase):
             self.assertEqual(int(n),len(data))
             self.assertEqual(hashlib.md5(data).hexdigest(),h)
             self.assertEqual(len(sizes),3)
-        self.assertTrue({'scripts/f364-vowifi','scripts/ss_runtime_nodes.sh'}<=seen)
+        self.assertTrue({'scripts/f364-vowifi','scripts/ss_runtime_nodes.sh','scripts/ss_chinadns_cache.sh','bin/timeout-zig','bin/dns_cache_mgr'}<=seen)
+        self.assertNotIn('bin/isutf8',seen)
         code=(B/'functions.sh').read_text()+(U/'install.sh').read_text()
         for term in ('ssconfig.sh restart','ssconfig.sh stop','/jffs/wglist','normalize_schema2','sh install.sh','install_now()'):
             self.assertNotIn(term,code)
@@ -44,6 +45,7 @@ class Upgrade(unittest.TestCase):
         partial=(T/'scripts/ss_partial_apply.sh').read_text()
         for code in (core,partial):
             self.assertNotIn('/jffs/f366/',code)
+            self.assertNotIn('/jffs/f368/',code)
             self.assertNotIn('acl.sh staged',code)
         self.assertIn('f364-vowifi emit',partial)
         check=func((U/'acl.sh').read_text(),'check')
@@ -54,16 +56,28 @@ class Upgrade(unittest.TestCase):
             allow+='-j RETURN\n'
             jump='-A TEST -g SHADOWSOCKS_SHU\n'
             script=check+f'mac=02:00:00:00:00:01; check nat TEST {proto} {port}'
-            for rules,ok in [(allow+jump,True),(jump+allow,False),(jump,False),
-                             (allow.replace(':01',':02')+jump,False),(allow+allow+jump,False),
-                             (allow.replace('-p','-s 192.0.2.1 -p')+jump,False)]:
+            ip_allow=f'-A TEST -s 192.0.2.1 -p {proto} '
+            if port:
+                ip_allow+='-m udp --dport 443 '
+            ip_allow+='-j RETURN\n'
+            ipmac_allow=f'-A TEST -s 192.0.2.1 -p {proto} -m mac --mac-source 02:00:00:00:00:01 '
+            if port:
+                ipmac_allow+='-m udp --dport 443 '
+            ipmac_allow+='-j RETURN\n'
+            for rules,ok in [(allow+jump,True),(jump,True),(jump+allow,False),
+                             (allow.replace(':01',':02')+jump,True),
+                             (allow.replace('02:00:00:00:00:01','02:00:00:00:00')+jump,False),
+                             (allow+allow+jump,False),(ip_allow+jump,True),(ipmac_allow+jump,True),
+                             ('-A TEST -s bad -j RETURN\n'+jump,False)]:
                 self.assertEqual(subprocess.run(['sh','-c',script],input=rules,text=True).returncode==0,ok)
         base=(T/'scripts/ss_base.sh').read_text()
-        test=func(base,'resolve_acl_mac')+'''
+        test=''.join(func(base,n) for n in ['normalize_acl_match_mode','get_acl_match_mode','resolve_acl_mac'])+'''
 normalize_acl_mac(){ echo "$1"; }
 ss_acl_mac_1=02:00:00:00:00:01
 acl_is_cidr_rule(){ return 1; }
-for ss_acl_ip_1 in 192.0.2.1 192.0.2.2; do resolve_acl_mac 1; done'''
+for ss_acl_ip_1 in 192.0.2.1 192.0.2.2; do resolve_acl_mac 1; done
+ss_acl_match_1=ip; if resolve_acl_mac 1; then exit 1; fi; true
+'''
         self.assertEqual(subprocess.check_output(['sh','-c',test],text=True).splitlines(),['02:00:00:00:00:01']*2)
 
     def test_hot_sequence(self):
@@ -78,11 +92,11 @@ kill_process(){ echo kill; }
 start_xray_launch(){ echo launch; }
 echo_date(){ :; }
 usleep(){ :; }
-f366_ready(){ test "$ready" = 1; }
+f368_ready(){ test "$ready" = 1; }
 start_dns_x(){ echo dns; }
 fss_named_listener(){ return 0; }
 restart_dnsmasq(){ echo forward; }
-f366_start test'''
+f368_start test'''
         for hot,equal,prefix in [(0,0,'launch'),(1,0,'kill launch'),(1,1,'sidecar')]:
             for ready in (0,1):
                 run=subprocess.run(['sh','-c',f'shunt_hot_restart={hot};equal={equal};ready={ready}\n'+f],capture_output=True,text=True)
@@ -171,7 +185,7 @@ for file in live applied rules db stamps dns domains sidecar;do grep -qx old "$f
             cmd=func(script,'health')+'''
 R=$PWD
 expired(){ return 1; }
-dbus(){ case "$2" in ss_basic_version_local)echo 3.6.6;;ss_basic_status)echo 1;;*)echo 0;;esac; }
+dbus(){ case "$2" in ss_basic_version_local)echo 3.6.8;;ss_basic_status)echo 1;;*)echo 0;;esac; }
 pidof(){ echo 1; }
 curl(){ echo 20; }
 export SSH_CONNECTION="$1"
@@ -266,7 +280,8 @@ curl(){ test "$kind" != missing || return 1; printf %s "$kind" >archive; }
             'resolve_acl_default_mode','is_legacy_acl_default_follow_profile',
             'resolve_acl_default_ports_raw','resolve_acl_default_udp_raw',
             'resolve_acl_ports','acl_is_cidr_rule','is_valid_acl_mac','normalize_acl_mac',
-            'resolve_acl_mac','get_acl_ip_mark'])
+            'resolve_acl_mac','get_acl_ip_mark','normalize_acl_match_mode','get_acl_match_mode',
+            'is_valid_acl_source','get_acl_rule_label'])
         code+=func(partial,'acl_collect_rule')
         code+=func(partial,'acl_stage_family').replace('/koolshare/scripts/f364-vowifi','voice')
         code+=func((U/'acl.sh').read_text(),'check')
@@ -321,3 +336,36 @@ grep -q -- '-g SHADOWSOCKS_SHU' 4.filter.new || exit 12
 grep -q -- '-j DNAT' 4.nat.new || exit 13
 '''
             subprocess.run(['bash','-c',defaults],cwd=d,check=True)
+            for match, source in [
+                ('ip', '-s 192.0.2.1'),
+                ('ip_mac', '-s 192.0.2.1 -m mac --mac-source 02:00:00:00:00:01'),
+                ('mac', '-m mac --mac-source 02:00:00:00:00:01'),
+            ]:
+                variant=code.split('for bypass in off lan; do')[0]+f'''
+ss_acl_match_1={match}
+bypass=off
+acl_stage_family 4 || exit 14
+check nat SHADOWSOCKS tcp 0 <4.nat.new || exit 15
+check nat SHADOWSOCKS_DNS_0 udp 0 <4.nat.new || exit 16
+check mangle SHADOWSOCKS udp 0 <4.mangle.new || exit 17
+check filter SHADOWSOCKS udp 443 <4.filter.new || exit 18
+grep -q -- '{source}' 4.mangle.new || exit 19
+if [ "{match}" = ip ] && grep -q -- '--mac-source' 4.*.new; then exit 20; fi
+if [ "{match}" != ip ] && ! grep -q -- '{source}' 4.filter.new; then exit 21; fi
+'''
+                subprocess.run(['bash','-c',variant],cwd=d,check=True)
+
+    def test_dns_hot_reload_dnsmasq_restart(self):
+        core=(T/'ss/ssconfig.sh').read_text()
+        runtime=func(core,'reload_dns_runtime')
+        self.assertIn('if [ "${_rdns_bin}" = "smartdns" ] && [ "${_rdns_port}" = "7913" ] && [ -x /jffs/scripts/airport-node-dns.sh ]; then', runtime)
+        self.assertIn('service restart_dnsmasq >/dev/null 2>&1 || return 1', runtime)
+        self.assertIn('until [ "$(pidof dnsmasq)" != "${_rdns_dm_pids}" ] && fss_named_listener udp 53 dnsmasq local4 >/dev/null; do', runtime)
+        self.assertLess(runtime.index('dns_wait_daemon_ready "${_rdns_bin}" "${_rdns_port}"'), runtime.index('service restart_dnsmasq'))
+        self.assertIn('elif [ "${_rdns_port}" != "53" ]; then', runtime)
+        self.assertIn('kill -HUP ${_rdns_dm_pids}', runtime)
+        cache=func(core,'reload_smartdns_cache')
+        self.assertIn('if [ "${ss_basic_dns_serverx:-0}" = "0" ] && [ -x /jffs/scripts/airport-node-dns.sh ]; then', cache)
+        self.assertIn('service restart_dnsmasq >/dev/null 2>&1 || return 1', cache)
+        self.assertIn('fss_named_listener udp 53 dnsmasq local4', cache)
+        self.assertIn('kill -HUP ${dm_pids}', cache)

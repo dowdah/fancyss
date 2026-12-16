@@ -4,8 +4,8 @@ set -eu
 set -o pipefail
 umask 077
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin:/koolshare/bin LC_ALL=C
-R=/jffs/f366
-W=/tmp/f366-private
+R=/jffs/f368
+W=/tmp/f368-private
 cd /
 keys() {
     { dbus list ss; dbus list fss; dbus list softcenter_module_shadowsocks; } |
@@ -35,14 +35,14 @@ record() {
     done < "$W/targets"
     while read -r p; do find "$p" -exec ls -ld {} \; ; done < "$W/present" | awk '{print $1,$9}' | sort > "$W/modes"
     cp "$W/present" "$W/pack"
-    echo tmp/f366-private >> "$W/pack"
+    echo tmp/f368-private >> "$W/pack"
     : > "$W/links"
     while read -r p; do find "$p" -type l; done < "$W/present" | while read -r p; do
         printf '%s %s\n' "$p" "$(readlink "$p")"
     done > "$W/links"
     { while read -r p; do find "$p" -type f; done < "$W/present"
-      find tmp/f366-private/db -type f
-      printf '%s\n' tmp/f366-private/keys tmp/f366-private/targets tmp/f366-private/links tmp/f366-private/jobs
+      find tmp/f368-private/db -type f
+      printf '%s\n' tmp/f368-private/keys tmp/f368-private/targets tmp/f368-private/links tmp/f368-private/jobs
     } | while IFS= read -r p; do sha256sum "$p"; done > "$W/checks"
 }
 fetch() {
@@ -55,17 +55,16 @@ verify() {
     decrypt | (umask 000; tar xzf - -C "$X/tree")
     rm -f "$X/archive"
     (cd "$X/tree"
-     while read -r p; do find "$p" -exec ls -ld {} \; ; done < tmp/f366-private/present | awk '{print $1,$9}' | sort > "$X/modes"
-     cmp -s "$X/modes" tmp/f366-private/modes
-     test "$(cat tmp/f366-private/db/ss_acl_mode_1)" = 0
-     test "$(tr A-F a-f <tmp/f366-private/db/ss_acl_mac_1 | sha256sum | cut -d' ' -f1)" = "$(cat "$R/device")"
-     sha256sum -c tmp/f366-private/checks > "$X/results" 2>&1
-     while read -r p target; do test "$(readlink "$p")" = "$target"; done < tmp/f366-private/links
-     while read -r k; do test -f "tmp/f366-private/db/$k"; done < tmp/f366-private/keys
-     echo "restore_verified files=$(wc -l < "$X/results") keys=$(wc -l < tmp/f366-private/keys) links=$(wc -l < tmp/f366-private/links)")
+     while read -r p; do find "$p" -exec ls -ld {} \; ; done < tmp/f368-private/present | awk '{print $1,$9}' | sort > "$X/modes"
+     cmp -s "$X/modes" tmp/f368-private/modes
+     test "$(cat tmp/f368-private/db/ss_basic_version_local)" = 3.6.6
+     sha256sum -c tmp/f368-private/checks > "$X/results" 2>&1
+     while read -r p target; do test "$(readlink "$p")" = "$target"; done < tmp/f368-private/links
+     while read -r k; do test -f "tmp/f368-private/db/$k"; done < tmp/f368-private/keys
+     echo "restore_verified files=$(wc -l < "$X/results") keys=$(wc -l < tmp/f368-private/keys) links=$(wc -l < tmp/f368-private/links)")
 }
 restore() {
-    D="$X/tree/tmp/f366-private"
+    D="$X/tree/tmp/f368-private"
     # Verified on this router before any live changes. Only plugin-owned roots.
     /bin/sh /koolshare/ss/ssconfig.sh stop > "$X/stop.log" 2>&1 || :
     for p in $(pidof anytls-zig 2>/dev/null || :); do
@@ -80,10 +79,13 @@ restore() {
         esac
     done < "$D/targets"
     # Do not replace a running standalone 6053 executable.
-    (cd "$X/tree"; grep -v '^jffs/bin/airdns$' tmp/f366-private/present > "$X/restore-list"
+    (cd "$X/tree"; grep -v '^jffs/bin/airdns$' tmp/f368-private/present > "$X/restore-list"
      tar cf - -T "$X/restore-list") | (umask 000; tar xf - -C /)
     test -x /jffs/bin/airdns || cp -p "$X/tree/jffs/bin/airdns" /jffs/bin/airdns
-    grep -v '  tmp/f366-private/' "$D/checks" > "$X/livechecks"
+    for p in jffs/.koolshare/bin/dns_cache_mgr jffs/.koolshare/bin/timeout-zig jffs/.koolshare/scripts/ss_chinadns_cache.sh; do
+        grep -Fqx "$p" "$D/present" || rm -f "/$p"
+    done
+    grep -v '  tmp/f368-private/' "$D/checks" > "$X/livechecks"
     sha256sum -c "$X/livechecks" > "$X/live-result" 2>&1
     keys > "$X/current"
     while read -r k; do grep -qxF "$k" "$D/keys" || dbus remove "$k"; done < "$X/current"
@@ -98,7 +100,7 @@ restore() {
     done < "$D/jobs"
     /bin/sh /jffs/scripts/airport-node-dns.sh ensure
     /bin/sh /koolshare/ss/ssconfig.sh restart > "$X/restart.log" 2>&1
-    test "$(dbus get ss_basic_version_local)" = 3.6.4
+    test "$(dbus get ss_basic_version_local)" = 3.6.6
     pidof xray >/dev/null && pidof smartdns >/dev/null && pidof anytls-zig >/dev/null || exit 8
     netstat -nlpt | grep '127.0.0.1:23456 ' | grep -q xray
     /bin/sh "$R/acl.sh" live
@@ -107,7 +109,7 @@ restore() {
     sync
     echo old_stack_restored
 }
-X=/tmp/f366-snapshot.$$
+X=/tmp/f368-snapshot.$$
 mkdir -m 700 "$X"
 trap 'rm -rf "$X"' EXIT
 case "${1:-}" in
@@ -119,7 +121,7 @@ capture)
     /bin/sh "$R/acl.sh" session
     [ "$(/bin/sh "$R/identity.sh")" = "$(cat "$R/identity")" ]
     test ! -e "$R/digest" && test ! -e "$R/key" && test ! -e "$W" || exit 4
-    test "$(dbus get ss_basic_version_local)" = 3.6.4
+    test "$(dbus get ss_basic_version_local)" = 3.6.6
     mkdir -m 700 "$W"
     trap 'rm -rf "$X" "$W"' EXIT
     record

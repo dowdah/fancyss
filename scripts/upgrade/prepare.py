@@ -36,11 +36,48 @@ def build(dst):
     line = 'append_if_not_exists mangle -A SHADOWSOCKS -p udp -m set --match-set ignlist dst -j RETURN\n'
     s = replace(s,line,line+'\t/koolshare/scripts/f364-vowifi apply || echo_date "VoWiFi exception unavailable"\n')
     old = 'if [ "${ss_basic_mode}" = "7" ] && [ "${shunt_hot_restart}" != "1" ] && ! should_bootstrap_dns_before_proxy; then'
-    s = replace(s,old,'''if f366_ordered; then
-        f366_start "$prepped_airport_servers" || return 1
+    s = replace(s,old,'''if f368_ordered; then
+        f368_start "$prepped_airport_servers" || return 1
         bootstrap_dns_first=1
         xray_wait_pending=1
     elif '''+old[3:])
+    # Upstream 3.6.7+ same-plan DNS hot reload also needs the dnsmasq restart.
+    old = '''\t\tif [ "${_rdns_port}" != "53" ]; then
+\t\t\t_rdns_dm_pids=$(pidof dnsmasq 2>/dev/null || true)
+\t\t\t[ -z "${_rdns_dm_pids}" ] || kill -HUP ${_rdns_dm_pids} >/dev/null 2>&1 || true
+\t\tfi
+'''
+    s = replace(s,old,'''\t\tif [ "${_rdns_bin}" = "smartdns" ] && [ "${_rdns_port}" = "7913" ] && [ -x /jffs/scripts/airport-node-dns.sh ]; then
+\t\t\t_rdns_dm_pids=$(pidof dnsmasq 2>/dev/null || true)
+\t\t\tservice restart_dnsmasq >/dev/null 2>&1 || return 1
+\t\t\tlocal _rdns_wait=0
+\t\t\tuntil [ "$(pidof dnsmasq)" != "${_rdns_dm_pids}" ] && fss_named_listener udp 53 dnsmasq local4 >/dev/null; do
+\t\t\t\t_rdns_wait=$((_rdns_wait+1)); [ "${_rdns_wait}" -lt 100 ] || return 1
+\t\t\t\tusleep 100000
+\t\t\tdone
+\t\telif [ "${_rdns_port}" != "53" ]; then
+\t\t\t_rdns_dm_pids=$(pidof dnsmasq 2>/dev/null || true)
+\t\t\t[ -z "${_rdns_dm_pids}" ] || kill -HUP ${_rdns_dm_pids} >/dev/null 2>&1 || true
+\t\tfi
+''')
+    old = '''\t# Also clear dnsmasq cache if user ever had custom cache-size
+\tlocal dm_pids=""
+\tdm_pids=$(pidof dnsmasq 2>/dev/null || true)
+\t[ -z "${dm_pids}" ] || kill -HUP ${dm_pids} >/dev/null 2>&1 || true
+'''
+    s = replace(s,old,'''\t# Also clear dnsmasq cache if user ever had custom cache-size
+\tlocal dm_pids="" dm_wait=0
+\tdm_pids=$(pidof dnsmasq 2>/dev/null || true)
+\tif [ "${ss_basic_dns_serverx:-0}" = "0" ] && [ -x /jffs/scripts/airport-node-dns.sh ]; then
+\t\tservice restart_dnsmasq >/dev/null 2>&1 || return 1
+\t\tuntil [ "$(pidof dnsmasq)" != "${dm_pids}" ] && fss_named_listener udp 53 dnsmasq local4 >/dev/null; do
+\t\t\tdm_wait=$((dm_wait+1)); [ "${dm_wait}" -lt 100 ] || return 1
+\t\t\tusleep 100000
+\t\tdone
+\telse
+\t\t[ -z "${dm_pids}" ] || kill -HUP ${dm_pids} >/dev/null 2>&1 || true
+\tfi
+''')
     write('ss/ssconfig.sh',s)
     s = (official/'scripts/ss_partial_apply.sh').read_text()
     line = '\thook="-p udp -j $prefix"'

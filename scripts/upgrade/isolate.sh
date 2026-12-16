@@ -3,8 +3,8 @@
 set -eu
 umask 077
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin:/koolshare/bin
-B=/tmp/f366/shadowsocks
-T=/tmp/f366/isolated
+B=/tmp/f368/shadowsocks
+T=/tmp/f368/isolated
 [ "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -gt 82000 ]
 ! netstat -nlpt |grep -Eq ':39(085|056|061|103|105|111) '
 mkdir "$T"

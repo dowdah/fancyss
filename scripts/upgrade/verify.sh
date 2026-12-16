@@ -3,9 +3,10 @@
 set -eu
 set -o pipefail
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin:/koolshare/bin
-R=/jffs/f366
-T=/tmp/f366
-[ "$(dbus get ss_basic_version_local):$(dbus get softcenter_module_shadowsocks_version)" = 3.6.6:3.6.6 ]
+R=/jffs/f368
+T=/tmp/f368
+[ "$(dbus get ss_basic_version_local):$(dbus get softcenter_module_shadowsocks_version)" = 3.6.8:3.6.8 ]
+for bin in timeout-zig dns_cache_mgr; do [ -x "/koolshare/bin/$bin" ] || exit 1; done
 [ "$(dbus get ss_basic_status)" = 1 ]
 [ "$(dbus get ss_basic_shunt_hot_reload)" = "$1" ]
 /bin/sh "$R/acl.sh" session

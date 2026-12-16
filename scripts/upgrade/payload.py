@@ -7,7 +7,7 @@ import tarfile
 import tempfile
 
 root = Path(__file__).resolve().parents[2]
-stage = root / '.cache/366'
+stage = root / '.cache/368'
 lock = json.loads((root / 'upstream.lock.json').read_text())
 package = stage / Path(lock['package']).name
 official = stage / 'official/shadowsocks'
@@ -23,7 +23,7 @@ def check(condition, message):
 
 
 def extract():
-    check(lock['version'] == '3.6.6' and digest(package) == lock['sha256'], 'Wrong release')
+    check(lock['version'] == '3.6.8' and digest(package) == lock['sha256'], 'Wrong release')
     with tempfile.TemporaryDirectory(dir=stage) as tmp, tarfile.open(package) as tf:
         names = set()
         for m in tf:
@@ -46,7 +46,7 @@ def extract():
                 return files
             check(tree(clean) == tree(official), 'Unexpected extracted contents')
     check((official/'.valid').read_text().strip() == 'hnd', 'Wrong architecture')
-    check((official/'ss/version').read_text().strip() == '3.6.6', 'Wrong version')
+    check((official/'ss/version').read_text().strip() == '3.6.8', 'Wrong version')
     targets = {'ss','configs/fancyss','scripts/ss_runtime_nodes.sh','scripts/f364-vowifi',
                'init.d/N99shadowsocks.sh','init.d/S99shadowsocks.sh'}
     inputs, destinations = set(), set()

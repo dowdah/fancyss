@@ -2,14 +2,14 @@
 set -eu
 umask 077
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin:/koolshare/bin
-cd /tmp/f366
+cd /tmp/f368
 f=/koolshare/scripts/ss_webtest.sh
 mem(){ awk '/MemAvailable:/{print $2}' /proc/meminfo; }
 procs(){ for n in xray anytls-zig smartdns airdns;do p=$(pidof "$n");awk '{print $1,$22}' "/proc/$p/stat"; done; }
-[ "$(dbus get ss_basic_version_local)" = 3.6.6 ]
+[ "$(dbus get ss_basic_version_local)" = 3.6.8 ]
 [ "$(dbus get ss_basic_latency_val)" = 2 ]
 [ ! -f /tmp/webtest.lock ]
-/bin/sh /jffs/f366/acl.sh live
+/bin/sh /jffs/f368/acl.sh live
 procs >bench.before
 low=$(mem)
 [ "$low" -ge 81920 ] || exit 12

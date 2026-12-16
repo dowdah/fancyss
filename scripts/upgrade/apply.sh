@@ -4,8 +4,8 @@ set -eu
 set -o pipefail
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin:/koolshare/bin
 umask 077
-R=/jffs/f366
-T=/tmp/f366
+R=/jffs/f368
+T=/tmp/f368
 cd "$T"
 mark(){ echo "$(date +%s) $1" >>phase; }
 [ ! -e phase ]

@@ -2,8 +2,8 @@
 set -eu
 umask 077
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin:/koolshare/bin
-R=/jffs/f366
-hook=/koolshare/init.d/S95f366-rollback.sh
+R=/jffs/f368
+hook=/koolshare/init.d/S95f368-rollback.sh
 now() { cut -d. -f1 /proc/uptime; }
 boot() { cat /proc/sys/kernel/random/boot_id; }
 lock() { exec 9>"$R/state.lock"; flock -x 9; }
@@ -18,8 +18,8 @@ finish() {
     sync
 }
 recover() {
-    if [ "$R" != /jffs/f366 ]; then
-        /bin/sh /jffs/f366/snapshot.sh drill
+    if [ "$R" != /jffs/f368 ]; then
+        /bin/sh /jffs/f368/snapshot.sh drill
         finish simulated
         return
     fi
@@ -36,7 +36,7 @@ recover() {
 }
 health() {
     [ -f "$R/pending" ] && [ ! -e "$R/rolling" ] && ! expired || return 1
-    [ "$(dbus get ss_basic_version_local)" = 3.6.6 ] || return 1
+    [ "$(dbus get ss_basic_version_local)" = 3.6.8 ] || return 1
     for service in xray anytls-zig smartdns airdns; do pidof "$service" >/dev/null || return 1; done
     [ ! -e "$R/failed" ] || return 1
     [ "$(/bin/sh "$R/identity.sh")" = "$(cat "$R/identity")" ] || return 1
@@ -62,10 +62,10 @@ watch() {
         sleep 4
     done
 }
-url=$(cat /jffs/f366/url)
+url=$(cat /jffs/f368/url)
 case "$1" in
 drill)
-    R=/tmp/f366/drill.$$
+    R=/tmp/f368/drill.$$
     mkdir -m 700 "$R"
     hook="$R/dummy-hook"
     boot > "$R/boot"; echo 0 > "$R/limit"; touch "$hook" "$R/pending"
@@ -74,7 +74,7 @@ drill)
     (watch)
     [ -f "$R/simulated" ]
     rm -rf "$R"
-    boot > /jffs/f366/tested
+    boot > /jffs/f368/tested
     echo timeout_drill_ok;;
 arm)
     lock
@@ -83,11 +83,11 @@ arm)
     [ ! -e "$hook" ]
     /bin/sh "$R/acl.sh" session
     [ "$(/bin/sh "$R/identity.sh")" = "$(cat "$R/identity")" ]
-    [ "$(dbus get ss_basic_version_local)" = 3.6.4 ]
+    [ "$(dbus get ss_basic_version_local)" = 3.6.6 ]
     curl -q --noproxy '*' -fsS --max-time 8 "${url%/*}/health" >"$R/last"
     now > "$R/start"
     boot > "$R/boot"; deadline
-    printf '%s\n' '#!/bin/sh' '[ "$1" = stop ] || nohup /bin/sh /jffs/f366/guard.sh watch </dev/null >/dev/null 2>&1 &' > "$hook"
+    printf '%s\n' '#!/bin/sh' '[ "$1" = stop ] || nohup /bin/sh /jffs/f368/guard.sh watch </dev/null >/dev/null 2>&1 &' > "$hook"
     chmod 700 "$hook"; touch "$R/pending"; sync
     release
     nohup /bin/sh "$R/guard.sh" watch </dev/null >"$R/watch.log" 2>&1 &

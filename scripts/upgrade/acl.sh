@@ -1,40 +1,65 @@
 #!/bin/sh
-# Pin only the hash of the management interface. Never fall back to a leased IP.
+# Verify the management path is on the LAN. Never fall back to a leased IP.
+# ACL rows may be empty; only the pinned management MAC digest is checked.
 set -eu
 export PATH=/koolshare/bin:/usr/sbin:/usr/bin:/sbin:/bin
-pin=/jffs/f366/device
-mac=$(dbus get ss_acl_mac_1 | tr A-F a-f)
-echo "$mac" | grep -Eq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'
-[ "$(dbus get ss_acl_mode_1)" = 0 ]
+pin=/jffs/f368/device
+session_mac() {
+    ip=${SSH_CONNECTION%% *}
+    [ -n "$ip" ] && ip route get "$ip" | grep -q 'dev br0 ' || return 1
+    mac=$(awk -v ip="$ip" '$1==ip && $6=="br0"{print tolower($4)}' /proc/net/arp)
+    echo "$mac" | grep -Eq '^([0-9a-f][0-9a-f]:){5}[0-9a-f][0-9a-f]$' || return 1
+    printf '%s\n' "$mac"
+}
+digest_of() { sha256sum | cut -d' ' -f1; }
 [ "$(dbus get ss_basic_proxy_ipv6)" = 0 ]
 [ "$(dbus get ss_basic_dns_hijack)" = 1 ]
-digest=$(echo "$mac" | sha256sum | cut -d' ' -f1)
 case "$1" in
-pin|session)
-    ip=${SSH_CONNECTION%% *}
-    [ -n "$ip" ] && ip route get "$ip" | grep -q 'dev br0 ' || exit 1
-    [ "$mac" = "$(awk -v ip="$ip" '$1==ip && $6=="br0"{print tolower($4)}' /proc/net/arp)" ]
-    if [ "$1" = pin ]; then
-        [ "$digest" = "$2" ] && [ ! -e "$pin" ] || exit 1
-        (umask 077; set -C; echo "$digest" > "$pin")
-    fi ;;
+pin)
+    mac=$(session_mac)
+    digest=$(printf '%s\n' "$mac" | digest_of)
+    [ "$digest" = "${2:-}" ] && [ ! -e "$pin" ] || exit 1
+    (umask 077; set -C; echo "$digest" > "$pin")
+    exit 0 ;;
+session)
+    mac=$(session_mac)
+    digest=$(printf '%s\n' "$mac" | digest_of)
+    [ "$digest" = "$(cat "$pin")" ] || exit 1 ;;
+live)
+    [ -s "$pin" ] || exit 1 ;;
+check) ;;
+*) exit 2 ;;
 esac
-[ "$digest" = "$(cat "$pin")" ]
-[ "$1" != pin ] || exit 0
 check() {
-    awk -v mac="$mac" -v chain="$2" -v proto="$3" -v port="$4" '
+    awk -v chain="$2" '
+    function valid_mac(m) { return m ~ /^[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]:[0-9a-f][0-9a-f]$/ }
+    function valid_src(s) { return s ~ /^[0-9][0-9.]*(\/[0-9][0-9]*)?$/ }
     $1=="-A" && $2==chain {
-        s=tolower($0)
-        if(index(s,"--mac-source " mac " ") && index(s,"-p " proto " ") && $NF=="RETURN"){
-            if (port==443 && s!~/--dport 443 /) exit 1
-            if (!port && s~/--dport|--sport/) exit 1
-            for(i=3;i<=NF;i++) if($i!="mac" && $i!="-p" && $i!=proto && $i!="-m" && $i!="--mac-source" && tolower($i)!=mac && $i!="-j" && $i!="RETURN" && !(port && ($i=="--dport" || $i==443))) exit 1
-            seen++
+        line=$0
+        if (line in seen) exit 1
+        seen[line]=1
+        lc=tolower(line)
+        source=0
+        if (index(lc," --mac-source ") > 0) {
+            for (i=1;i<NF;i++) if ($i=="--mac-source") {
+                if (!valid_mac($(i+1))) exit 1
+                source=1
+            }
+        }
+        if (index(lc," -s ") > 0) {
+            for (i=1;i<NF;i++) if ($i=="-s") {
+                if (!valid_src($(i+1))) exit 1
+                source=1
+            }
+        }
+        if (source) {
+            if ($NF!="RETURN") exit 1
+            if (policy) exit 1
         } else if ($NF!="RETURN") {
-            if(!seen) exit 1
             policy++
         }
-    } END {if(seen!=1 || !policy)exit 1}'
+    }
+    END { if (!policy) exit 1 }'
 }
 table() {
     if [ -n "${2:-}" ]; then cat "$2/4.$1.new"; else iptables -t "$1" -S; fi

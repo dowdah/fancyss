@@ -4,11 +4,11 @@ set -eu
 set -o pipefail
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin:/koolshare/bin
 umask 077
-R=/jffs/f366
+R=/jffs/f368
 D=$R/hot
-T=/tmp/f366
+T=/tmp/f368
 F=/var/run/fancyss-shunt-hot
-hook=/koolshare/init.d/S95f366-trial.sh
+hook=/koolshare/init.d/S95f368-trial.sh
 fields='ss_basic_shunt_hot_reload ss_basic_shunt_rules ss_basic_shunt_custom_presets ss_basic_shunt_default_node ss_basic_shunt_default_node_identity ss_basic_shunt_ingress_mode ss_basic_shunt_rule_ts fss_node_current fss_node_current_identity ssconf_basic_node'
 clock(){ cut -d. -f1 /proc/uptime; }
 boot(){ cat /proc/sys/kernel/random/boot_id; }
@@ -24,7 +24,7 @@ setfield(){
     if [ -n "$value" ]; then dbus set "$2=$value"; else dbus remove "$2"; fi
 }
 check(){
-    [ "$(dbus get ss_basic_version_local):$(dbus get ss_basic_status)" = 3.6.6:1 ]
+    [ "$(dbus get ss_basic_version_local):$(dbus get ss_basic_status)" = 3.6.8:1 ]
     [ "$(/bin/sh "$R/identity.sh")" = "$(cat "$R/identity")" ]
     /bin/sh "$R/acl.sh" session
     for s in xray anytls-zig smartdns airdns;do [ "$(pidof "$s"|wc -w)" = 1 ];done
@@ -58,7 +58,7 @@ finish(){
 }
 restore(){
     [ -f "$D/pending" ]
-    [ "$(dbus get ss_basic_version_local)" = 3.6.6 ]
+    [ "$(dbus get ss_basic_version_local)" = 3.6.8 ]
     mkdir -p "$T"
     work=$T/restore.$$
     mkdir "$work"
@@ -92,7 +92,7 @@ arm)
     [ ! -e "$D/pending" ] && [ ! -e "$hook" ] && [ -s "$D/sha" ] || exit 1
     boot >"$D/boot"
     expiry
-    printf '%s\n' '#!/bin/sh' '[ "$1" = stop ] || nohup /bin/sh /jffs/f366/trial.sh watch </dev/null >/dev/null 2>&1 &' >"$hook"
+    printf '%s\n' '#!/bin/sh' '[ "$1" = stop ] || nohup /bin/sh /jffs/f368/trial.sh watch </dev/null >/dev/null 2>&1 &' >"$hook"
     chmod 700 "$hook"
     touch "$D/pending"
     sync
@@ -122,7 +122,7 @@ status)
     [ -f "$D/pending" ] && [ "$(boot)" = "$(cat "$D/boot")" ] || exit 1
     kill -0 "$(cat "$D/pid")"
     [ "$(clock)" -lt "$(cat "$D/until")" ]
-    [ "$(dbus get ss_basic_version_local)" = 3.6.6 ]
+    [ "$(dbus get ss_basic_version_local)" = 3.6.8 ]
     /bin/sh "$R/acl.sh" session
     case "$1" in
     enable|reapply|cold)
@@ -149,8 +149,8 @@ status)
         11|5|3)
             jq -e --arg tag "proxy$target" 'any(.outbounds[];.tag==$tag and .protocol=="socks")' /koolshare/ss/xray.json >/dev/null
             rules=$(base64 -d <"$src" | jq -cer --arg t "$target" '
-                select(all(.[];.id!="f366probe")) |
-                ([{id:"f366probe",source:"custom",enabled:"1",preset:"",remark:"",custom_b64:("full:icanhazip.com"|@base64),target_node_id:$t}]+.)|@base64')
+                select(all(.[];.id!="f368probe")) |
+                ([{id:"f368probe",source:"custom",enabled:"1",preset:"",remark:"",custom_b64:("full:icanhazip.com"|@base64),target_node_id:$t}]+.)|@base64')
             dbus set "ss_basic_shunt_rules=$rules" ;;
         *) exit 2 ;;
         esac
@@ -160,10 +160,10 @@ status)
         routes
         if [ "$target" = clear ];then
             [ "$(/bin/sh "$R/identity.sh")" = "$(cat "$R/identity")" ]
-            ! grep -q f366probe /koolshare/ss/xray.json || exit 1
+            ! grep -q f368probe /koolshare/ss/xray.json || exit 1
             sha256sum -c "$T/dns.sha"
         else
-            jq -e --arg t "proxy$target" 'any(.routing.rules[];.ruleTag=="fss_f366probe_domain" and .outboundTag==$t and .domain==["full:icanhazip.com"])' /koolshare/ss/xray.json >/dev/null
+            jq -e --arg t "proxy$target" 'any(.routing.rules[];.ruleTag=="fss_f368probe_domain" and .outboundTag==$t and .domain==["full:icanhazip.com"])' /koolshare/ss/xray.json >/dev/null
         fi
         /bin/sh "$R/acl.sh" session
         echo "trial=$target smartdns=$(pidof smartdns)" ;;

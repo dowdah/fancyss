@@ -1,8 +1,39 @@
 # fancyss 家庭路由器恢复
 
-> 3.6.8 同步准备期间，升级工具已重定向到独立的 `/jffs/f368` 与 `/tmp/f368`；尚未在现场部署 3.6.8。升级完成后使用新的 3.6.8 恢复点回到 3.6.6，不要复用 `/jffs/f366` 的密钥、目录或守护脚本。本页下方 3.6.6/3.6.4 记录保留供升级前回溯，现场完成后需按实际恢复点更新。
+3.6.8 已于 2026-12-17 部署。当前升级前恢复点为 `/jffs/f368`（回到 3.6.6，快照保存了部署前配置与含热重载开启的 DBus；不要复用 `/jffs/f366` 的密钥、目录或守护脚本）。以下 3.6.6/3.6.4 内容仅作历史回溯。
 
-## 当前 3.6.6 的恢复顺序
+## 3.6.8 回退到 3.6.6
+
+恢复到部署前快照会覆盖 3.6.8 期间新增的节点、订阅、ACL 和设置；先保存需要保留的变更。恢复点密钥只保存在路由器 `/jffs/f368`，密文由 LAN 备份机保存；URL 指向本机回环 `127.0.0.1:18664/baseline.enc`，部署时通过 SSH 反向隧道提供。不要在公网暴露 vault 或密钥。
+
+1. 在 LAN 备份机的部署工作目录恢复只读 vault，并保持 SSH 反向隧道（端口与路由器 `/jffs/f368/url` 一致）：
+
+```sh
+python3 scripts/backup/vault.py 127.0.0.1 127.0.0.1 --read-only --seconds 7200
+ssh -N -R 127.0.0.1:18664:127.0.0.1:18664 -p 2333 ROUTER_USER@ROUTER_HOST
+```
+
+2. 在路由器确认无进行中的升级/试验，并做隔离校验：
+
+```sh
+cd /jffs/f368
+/bin/sh guard.sh status
+/bin/sh trial.sh status
+/bin/sh snapshot.sh drill
+df -k /jffs /data /tmp
+grep MemAvailable /proc/meminfo
+```
+
+3. 仅在演练输出 `restore_verified` 且明确要覆盖当前配置时，脱离 SSH 执行回退；不要改写 `pending` 或并发重试：
+
+```sh
+umask 077
+nohup /bin/sh guard.sh rollback </dev/null >manual.log 2>&1 &
+```
+
+4. 用新 SSH 会话确认 `/bin/sh /jffs/f368/guard.sh status` 返回 `restored`，核对版本 3.6.6、Xray、AnyTLS Zig、SmartDNS、6053、定时任务、ACL 与 LAN。若失败先保留受限日志，检查密文摘要、隧道、空间与挂载点，确认后再重试。
+
+## 3.6.6 → 3.6.4 恢复顺序（历史）
 
 局部异常先处理对应功能。热重载专项失败时优先恢复 3.6.6 的试验前配置。需要恢复整个插件时才使用本次 3.6.4 快照。下文另附 3.5.30 的历史流程，不能混用两个版本的密钥、目录和脚本。
 

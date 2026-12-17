@@ -1,6 +1,6 @@
 # fancyss 家庭网络兼容补丁
 
-此分支以 [hq450/fancyss 3.6.8](https://github.com/hq450/fancyss/tree/f74fb3e28eda145f5f5efb8527e346d31dce5f7c) 的官方 `hnd_full` 包为基础，维护本地兼容补丁、迁移和验收工具。官方包、路由器配置和备份不入库。其他架构、Lite 包和其他版本尚未验收。3.6.8 同步准备说明见[升级准备](docs/upgrade-3.6.8.md)，3.6.6 的现场记录保留在[3.6.6 升级记录](docs/upgrade-3.6.6.md)供回溯。
+此分支以 [hq450/fancyss 3.6.8](https://github.com/hq450/fancyss/tree/f74fb3e28eda145f5f5efb8527e346d31dce5f7c) 的官方 `hnd_full` 包为基础，维护本地兼容补丁、迁移和验收工具。官方包、路由器配置和备份不入库。其他架构、Lite 包和其他版本尚未验收。3.6.8 同步与验收记录见[升级准备](docs/upgrade-3.6.8.md)，3.6.6 的现场记录保留在[3.6.6 升级记录](docs/upgrade-3.6.6.md)供回溯。
 
 旧版 Go AnyTLS、跨平台打包和测试保留在本地标签 `archive/3.5.30-native-121ae5a` 及提交 `121ae5a`。保留的旧版[验收记录](doc/implementation/anytls-reliab1-post-deploy-brief.md)用于回溯，旧版并发策略不适用于官方 Zig 客户端。
 

@@ -6,6 +6,8 @@
 
 ## 使用
 
+- [GCloud 独立分流、路由器自动选路和回退](integrations/gcloud/README.md)
+
 - [3.6.8 同步准备与验收](docs/upgrade-3.6.8.md)
 - [3.6.6 升级和验收（历史）](docs/upgrade-3.6.6.md)
 - [历史迁移记录和验收](docs/migration-3.6.4.md)

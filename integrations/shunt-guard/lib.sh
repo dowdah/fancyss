@@ -76,11 +76,31 @@ sg_list_has() {
     case " $2 " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
+# RAM-only bounded history. Never appended to the persistent events.log.
+sg_hist() {
+    local now msg line
+    now=$(sg_clock)
+    msg=$*
+    mkdir -p "$SG_STATE"
+    line="$now $msg"
+    printf '%s\n' "$line" >> "$SG_STATE/history"
+    tail -100 "$SG_STATE/history" > "$SG_STATE/history.new.$$" &&
+        mv "$SG_STATE/history.new.$$" "$SG_STATE/history"
+}
+
 sg_log() {
     local now mem msg pdir line
+    msg=$*
+    # Night-migration no-candidate lines repeat every tick during 02:00-05:00;
+    # keep them in RAM history so they cannot evict real events from events.log.
+    case "$msg" in
+        "no_healthy_alternate "*" night_migrate")
+            sg_hist "$msg"
+            return 0
+            ;;
+    esac
     now=$(sg_clock)
     mem=$(sg_mem_avail)
-    msg=$*
     mkdir -p "$SG_STATE"
     line="$now $msg"
     printf '%s\n' "$line" >> "$SG_STATE/history"

@@ -11,7 +11,7 @@
 | 文件 | 职责 |
 |---|---|
 | `policy.json` | 地区池、目标策略、SLO、评分、夜间迁回、防抖、不变量（静态配置，所有目标初始 `mode: "observe"`） |
-| `lib.sh` | 共享路径/环境覆盖、状态文件、日志裁剪（`history` 100 行，持久 `events.log` 200 行）、时间窗与版本门禁 |
+| `lib.sh` | 共享路径/环境覆盖、状态文件、日志裁剪（`history` 100 行，持久 `events.log` 200 行；`sg_hist` 仅写 RAM 历史）、时间窗与版本门禁 |
 | `catalog.sh` | 调 `node-tool list --format json --effective` + 读取 `xray.json` 已加载本地端口，输出无凭据节点清单 `catalog.json`（`region / tier / rate / probeable / excluded / loaded_port`） |
 | `probes.sh` | 单本地 SOCKS 端口探测：`fast`、`google_light`、`ai_light`、`docker_light`、`iap_head`、`iap_full`、`held`；输出各 leg 与 `result <rc> <score> <status>` |
 | `probe_runner.sh` | 串行单实例探测沙箱：已加载 AnyTLS 复用经核对配置的 `anytls-zig` 端口；未加载节点按内存门禁拉起私有一次性 `probe-anytls`（端口 `39672`，与旧 `gcloud` 的 `39671` 错开以支持 Phase 1 并用；退出/信号 `trap` 强制清理）；VLESS 等非 AnyTLS 一律 `rc=2` 跳过 |
@@ -65,13 +65,13 @@
 - 前置门禁：`flock /var/lock/fancyss.lock`、`ss_basic_enable=1`、`ss_basic_mode=7`、`ss_basic_shunt_hot_reload=1`、`ss_failover_enable!=1`、`fss_node_postsave_ids` 为空、版本能力 `>=3.6.8`（版本缺省时以热重载能力为准）、无 `pending` 且 `applied` 存在、无 `webtest.lock`、`xapi-tool routing-list-rule == xray.json`、持锁前后 TOCTOU Stamp（`fss_node_order`、`ss_basic_shunt_rules`、`ss_basic_shunt_default_node`、`fss_node_current`、涉及节点的 `fss_node_<id>`）一致、原生规则与 `required_preset` 校验、`cm_recording_body` 必须保持 `DIRECT` 与 `fss_cm_recording_body_domain` 先于 `fss_internal_proxy_site` 的不变量、活跃目标数 `<= max_active_targets`、分级内存（全部目的节点已加载 `>=24 MiB`，否则 `>=48 MiB`）。
 - 8 个事务键：`ss_basic_shunt_rules`、`ss_basic_shunt_custom_presets`、`ss_basic_shunt_default_node`、`ss_basic_shunt_default_node_identity`、`fss_node_current`、`fss_node_current_identity`、`ssconf_basic_node`、`ss_basic_shunt_rule_ts`。只改写受管规则对象的 `target_node_id` / `target_node_identity` 与 `ss_basic_shunt_rule_ts`；`custom_presets` 只备份不修改；默认目标变更时同步写其余 5 个默认/SOCKS 键。
 - 单次调用 `ss_config.sh start_shunt_hot`（关闭锁 FD）。`rc=2`：回滚 8 键并记录 `hot_reload_deferred_rc2`，退出码 `3`；其他非 0（含 `rc=1`、`rc=75`）：回滚并退出 `1`。
-- 后验：`live` 一致、未变更路由规则哈希不变、`xray` PID 不变（`allow_cold_fallback="never"`）、受管规则 outbound 为 `proxy<to>`、默认目标的 `fss_default` / `fss_socks_in` / `fss_internal_proxy_site`（及存在的 `fss_internal_proxy_cidr` / `fss_status_probe` / `fss_dns_udp_relay`）全部为 `proxy<to>`、不变量仍成立、DBus 回读一致、每个切换目标（非同 ID reconcile）经 `probe_runner fast` 回环复测（新拉起 sidecar 允许一次 2 秒稳定重试）；复测 `rc=2` 视为资源跳过（`failed_verify_probe_skipped`，不失败/不隔离），`rc=1` 或其他失败则完整回滚 8 键并重放热重载。`rc!=0/2` 的 apply 失败或任后验失败还会把本批非 reconcile 目的节点写入 `nodes/<identity>/quarantine_until = now + 1800s`（`failed_candidate_quarantined`），使下一轮自动换下一个候选；`rc=2` 只延后不隔离候选。
+- 后验：`live` 一致、未变更路由规则的归一化 `(ruleTag, outboundTag)` 有序序列不变（热重载会重新生成全部 `fss_*_domain` / `fss_*_ip` / `fss_default` 规则，域名/IP 载荷、键顺序与格式差异视为良性；未受管规则新增/删除、未受管规则之间的顺序变化及 `outboundTag` 变化仍会失败）、`xray` PID 不变（`allow_cold_fallback="never"`）、受管规则 outbound 为 `proxy<to>`、默认目标的 `fss_default` / `fss_socks_in` / `fss_internal_proxy_site`（及存在的 `fss_internal_proxy_cidr` / `fss_status_probe` / `fss_dns_udp_relay`）全部为 `proxy<to>`、不变量仍成立、DBus 回读一致、每个切换目标（非同 ID reconcile）经 `probe_runner fast` 回环复测（新拉起 sidecar 允许一次 2 秒稳定重试）；复测 `rc=2` 视为资源跳过（`failed_verify_probe_skipped`，不失败/不隔离），`rc=1` 或其他失败则完整回滚 8 键并重放热重载。任一后验失败都会在清理 `$tx` 前把有界、无凭据的归一化 `(ruleTag, outboundTag)` 差异写入 `$SG_STATE/last_verify_diff`。`rc!=0/2` 的 apply 失败仍把本批非 reconcile 目的节点写入 `nodes/<identity>/quarantine_until = now + 1800s`（`failed_candidate_quarantined`）；后验失败中只有候选自身相关的失败（`rule_outbound_*`、`default_outbound`、`loopback_probe_*`）隔离目的节点，`unmanaged_rules_changed`、`live_mismatch`、`xray_pid_changed`、不变量与 DBus 回读等本地校验失配只回滚不隔离；`rc=2` 只延后不隔离候选。
 - `commit.sh` 退出码：`0` 成功或无可执行行，`1` 失败并已回滚，`2` 跳过（锁忙/门禁/Stamp/内存等，无写入），`3` `rc=2` 延后并已回滚。
 
 ## 运行态与可观测性
 
-- RAM：`/tmp/fss-shunt-guard/`（`catalog.json`、`plan.tsv`、`targets/<target>/*`、`nodes/<identity>/*`、`history`、`candidate_cursor`），重启即清空。
-- 持久：`/jffs/scripts/shunt-guard/events.log`（最近 200 行；仅切换、回滚、推荐、失败、`anytls_*`、`held` 等事件）。
+- RAM：`/tmp/fss-shunt-guard/`（`catalog.json`、`plan.tsv`、`targets/<target>/*`、`nodes/<identity>/*`、`history`、`candidate_cursor`、`last_verify_diff`），重启即清空。
+- 持久：`/jffs/scripts/shunt-guard/events.log`（最近 200 行；仅切换、回滚、推荐、失败、`anytls_*`、`held` 等事件；`no_healthy_alternate <target> night_migrate` 只写 RAM `history`，不进入 `events.log`）。
 - 手动：`/bin/sh /jffs/scripts/shunt-guard/monitor.sh status | observe | plan | probe <id> <profile>`；`plan` 仅对 `mode=auto` 目标生成 `plan.tsv` 预览（不写 pending/DBus、不调用 commit）；`touch /tmp/fss-shunt-guard/hold` 进入轻量只读 `held` 模式（Phase 1 同时尊重旧 `/tmp/fss-gcloud-quality/hold`，可用 `SG_LEGACY_STATE` 覆盖路径）；`touch /jffs/scripts/shunt-guard/disabled` 跨重启停用。
 - 共存门禁：`monitor.sh auto` 在仍有任意目标 `mode=auto` 且 `cru l` 含旧 `#fss_gcloud_quality#` 时记录 `legacy_gcloud_conflict` 并退出（不写 DBus）；`observe` 不受影响。
 - 测试可覆盖环境：`SG_STATE`、`SG_POLICY`、`SG_XRAY`、`SG_SIDECAR`、`SG_LOCK`、`SG_HOT_STATE`、`SG_PENDING_FILE`、`SG_WEBTEST_LOCK`、`SG_SS_CONFIG`、`SG_NODE_TOOL`、`SG_PROBE_PORT`、`SG_ANYTLS_BIN`、`SG_UPTIME`、`SG_MEMINFO`、`SG_PERSIST_LOG`、`SG_PATH`、`SG_HOUR`、`SG_MINUTE`、`SG_TICK`、`SG_NOW_MS`、`SG_CRON_MINUTES`、`SG_LEGACY_DEST`、`SG_CRONTAB_DIR` 等。

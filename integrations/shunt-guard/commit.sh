@@ -282,11 +282,21 @@ tags_json=$(
         fi
     } | awk 'NF' | jq -R -s 'split("\n") | map(select(length > 0))'
 )
-other_hash() {
+# ss_shunt_hot_reload.sh re-emits every fss_*_domain / fss_*_ip / fss_default
+# rule on each hot reload, so raw rule JSON (domain/ip payloads, key order,
+# formatting) legitimately differs from the cold-start copy. Verify the routing
+# contract instead: the ordered list of unmanaged (ruleTag, outboundTag) pairs.
+other_norm() { # xray.json -> one normalized JSON pair per line
     jq -c --argjson tags "$tags_json" '
-        [ .routing.rules[]? | select(. as $r | ($tags | index(($r.ruleTag // ""))) == null) ]' "$SG_XRAY" | sha256sum | cut -d' ' -f1
+        .routing.rules[]?
+        | select((.ruleTag // "") as $t | ($tags | index($t)) == null)
+        | [(.ruleTag // ""), (.outboundTag // "")]' "$1"
 }
-before_hash=$(other_hash)
+other_norm_hash() { # config output_file -> sha256 of normalized pairs
+    other_norm "$1" > "$2"
+    sha256sum "$2" | cut -d' ' -f1
+}
+before_hash=$(other_norm_hash "$SG_XRAY" "$tx/other.before" 2>/dev/null) || before_hash="unavailable"
 
 restore_all() {
     local k cur bak
@@ -369,7 +379,10 @@ fi
 vreason=""
 verify_fail() { vreason=$1; }
 live || verify_fail live_mismatch
-[ -n "$vreason" ] || { [ "$(other_hash)" = "$before_hash" ] || verify_fail unmanaged_rules_changed; }
+# A malformed post-apply config must still reach the failure branch so the
+# diagnostic is saved and rollback runs instead of aborting under set -e.
+after_hash=$(other_norm_hash "$SG_XRAY" "$tx/other.after" 2>/dev/null) || after_hash="unavailable"
+[ -n "$vreason" ] || { [ "$after_hash" = "$before_hash" ] || verify_fail unmanaged_rules_changed; }
 if [ -z "$vreason" ] && [ "$cold_fallback" = never ]; then
     [ "$(pidof xray 2>/dev/null || true)" = "$pid_before" ] || verify_fail xray_pid_changed
 fi
@@ -423,8 +436,67 @@ if [ -z "$vreason" ]; then
     done
 fi
 
+# Local verification mismatches (unmanaged rule drift, live mismatch, xray PID,
+# invariants, DBus readback) do not prove the candidate node is unhealthy.
+# Only failures tied to the candidate's own routing or probe behavior quarantine.
+candidate_verification_failure() {
+    case "$1" in
+        rule_outbound_*|default_outbound|loopback_probe_*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# Bounded, secret-free diagnostic for the last failed verification. Records
+# only normalized (ruleTag, outboundTag) pairs and counts, never xray
+# outbounds, node configs, or credentials.
+save_verify_diff() {
+    local reason=$1 out="$SG_STATE/last_verify_diff" tmp rm_f ad_f
+    tmp="$out.tmp.$$"
+    rm_f="$tx/diff.removed"
+    ad_f="$tx/diff.added"
+    : > "$rm_f" 2>/dev/null || true
+    : > "$ad_f" 2>/dev/null || true
+    if [ -f "$tx/other.before" ] && [ -f "$tx/other.after" ]; then
+        awk 'FILENAME == ARGV[1] { avail[$0]++; next }
+             { if (avail[$0] > 0) { avail[$0]--; next } print }' \
+            "$tx/other.after" "$tx/other.before" > "$rm_f" 2>/dev/null || true
+        awk 'FILENAME == ARGV[1] { avail[$0]++; next }
+             { if (avail[$0] > 0) { avail[$0]--; next } print }' \
+            "$tx/other.before" "$tx/other.after" > "$ad_f" 2>/dev/null || true
+    fi
+    {
+        printf 'time=%s\n' "$(date '+%Y-%m-%d %H:%M:%S')"
+        printf 'reason=%s\n' "$reason"
+        printf 'summary=%s\n' "$summary"
+        printf 'before_hash=%s\n' "$before_hash"
+        printf 'after_hash=%s\n' "${after_hash:-}"
+        printf 'before_count=%s\n' "$(wc -l < "$tx/other.before" 2>/dev/null | tr -d ' ' || true)"
+        printf 'after_count=%s\n' "$(wc -l < "$tx/other.after" 2>/dev/null | tr -d ' ' || true)"
+        if [ "$before_hash" != "${after_hash:-}" ] && [ ! -s "$rm_f" ] && [ ! -s "$ad_f" ]; then
+            printf 'order_changed=1\n'
+        fi
+        if [ -s "$rm_f" ]; then
+            printf '%s\n' '--- removed_or_changed (before) ---'
+            head -n 40 "$rm_f" 2>/dev/null || true
+        fi
+        if [ -s "$ad_f" ]; then
+            printf '%s\n' '--- added_or_changed (after) ---'
+            head -n 40 "$ad_f" 2>/dev/null || true
+        fi
+        if [ -n "$tags_json" ] && [ "$tags_json" != "[]" ] && [ -f "$SG_XRAY" ]; then
+            printf '%s\n' '--- checked_rules_actual ---'
+            jq -c --argjson tags "$tags_json" '
+                .routing.rules[]?
+                | select((.ruleTag // "") as $t | ($tags | index($t)) != null)
+                | [(.ruleTag // ""), (.outboundTag // "")]' "$SG_XRAY" 2>/dev/null | head -n 40 || true
+        fi
+    } 2>/dev/null | head -n 120 > "$tmp" || true
+    mv -f "$tmp" "$out" 2>/dev/null || rm -f "$tmp" 2>/dev/null || true
+}
+
 if [ -n "$vreason" ]; then
-    quarantine_failed
+    save_verify_diff "$vreason"
+    if candidate_verification_failure "$vreason"; then quarantine_failed; fi
     sg_log "failed_verify $vreason $summary"
     rollback
     exit 1

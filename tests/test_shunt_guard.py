@@ -393,15 +393,70 @@ cur = str(db.get("fss_node_current", ""))
 dflt = str(db.get("ss_basic_shunt_default_node", ""))
 eff = cur if cur.isdigit() else dflt
 etag = tag_for(eff) if eff else "direct"
+skip_tags = set(filter(None, os.environ.get("MOCK_APPLY_SKIP_TAGS_UPDATE", "").split(",")))
+if os.environ.get("MOCK_APPLY_SKIP_SOCKS_IN_UPDATE") == "1":
+    skip_tags.add("fss_socks_in")
 for r in xray.get("routing", {{}}).get("rules", []):
     if r.get("ruleTag") in ("fss_default", "fss_socks_in", "fss_internal_proxy_site",
                             "fss_internal_proxy_cidr", "fss_status_probe", "fss_dns_udp_relay"):
+        if r.get("ruleTag") in skip_tags:
+            continue
         r["outboundTag"] = etag
+rules = xray.get("routing", {{}}).get("rules", [])
+if os.environ.get("MOCK_APPLY_REEMIT_BENIGN") == "1":
+    import re
+    pat = re.compile(r"^fss_(default(__.*)?|.*_(domain|ip)(__.*)?)$")
+    for i, r in enumerate(rules):
+        if not pat.match(r.get("ruleTag", "")):
+            continue
+        # Hot-reload re-emission: same ruleTag/outboundTag/position, but a
+        # refreshed payload and a different JSON key order (raw bytes differ).
+        new = {{"outboundTag": r.get("outboundTag")}}
+        if "domain" in r:
+            new["domain"] = list(reversed(r.get("domain", []))) + ["reload-refreshed.test"]
+        if "ip" in r:
+            new["ip"] = list(r.get("ip", [])) + ["192.0.2.0/24"]
+        if "network" in r:
+            new["network"] = r.get("network")
+        new["ruleTag"] = r.get("ruleTag", "")
+        new["type"] = r.get("type", "field")
+        rules[i] = new
+mutation = os.environ.get("MOCK_APPLY_UNMANAGED_MUTATION", "")
 if os.environ.get("MOCK_APPLY_CORRUPT_UNMANAGED") == "1":
-    for r in xray.get("routing", {{}}).get("rules", []):
+    mutation = mutation or "outbound"
+if mutation == "outbound":
+    for r in rules:
         if r.get("ruleTag") == "fss_internal_direct_site":
             r["outboundTag"] = "reject"
+elif mutation == "add":
+    rules.append({{"type": "field", "ruleTag": "fss_rogue_domain",
+                   "domain": ["rogue.test"], "outboundTag": "proxy10"}})
+elif mutation == "remove":
+    rules[:] = [r for r in rules if r.get("ruleTag") != "fss_internal_direct_site"]
+elif mutation == "reorder":
+    for i, r in enumerate(rules):
+        if r.get("ruleTag") == "fss_internal_direct_site":
+            moved = rules.pop(i)
+            rules.append(moved)
+            break
+elif mutation == "rename":
+    for r in rules:
+        if r.get("ruleTag") == "fss_internal_direct_site":
+            r["ruleTag"] = "fss_internal_direct_site_copy"
+            break
+elif mutation == "many":
+    for i in range(600):
+        rules.append({{"type": "field", "ruleTag": f"fss_bulk_{{i}}_domain",
+                       "domain": [f"b{{i}}.test"], "outboundTag": "proxy10"}})
+if os.environ.get("MOCK_APPLY_CORRUPT_DBUS_RULES") == "1":
+    marker = os.path.join(os.path.dirname(__file__), "dbus.corrupted")
+    if not os.path.exists(marker):
+        open(marker, "w").write("1")
+        db["ss_basic_shunt_rules"] = "W10="
+        json.dump(db, open(p, "w"))
 json.dump(xray, open(os.environ["MOCK_XRAY"], "w"))
+if os.environ.get("MOCK_APPLY_CORRUPT_XRAY_JSON") == "1":
+    open(os.environ["MOCK_XRAY"], "w").write("{{ truncated")
 drift = os.environ.get("MOCK_APPLY_DRIFT_LIVE", "")
 if drift:
     open(drift, "w").write('{{"rules":[]}}')
@@ -1354,6 +1409,8 @@ class GCloudSharedPoolTests(PolicyEvalBase):
         plan = self.eval()
         self.assertEqual(plan, [])
         self.assertIn("no_healthy_alternate gcloud_iap failover", self.h.history())
+        # Non-night_migrate no_healthy_alternate stays in persistent events.log.
+        self.assertIn("no_healthy_alternate gcloud_iap failover", self.h.events.read_text())
 
 
 class NightMigrationTests(PolicyEvalBase):
@@ -1388,6 +1445,8 @@ class NightMigrationTests(PolicyEvalBase):
         self.assertEqual(self.target_state("default", "last_switch"), "6300")
         self.assertEqual(self.node_state("id_11", "cooldown_until"), str(6300 + 600))
         self.assertIn("committed night_migrate default 11->10", self.h.history())
+        events = self.h.events.read_text()
+        self.assertIn("committed night_migrate default 11->10", events)
 
         # Cooldown blocks another night migration even after dwell.
         self.at(6300 + 24000, hour="03", minute="15")
@@ -1395,6 +1454,8 @@ class NightMigrationTests(PolicyEvalBase):
         self.assertEqual(plan2, [])
         self.assertIn("skip_marginal default 11 rate_not_lower", self.h.history())
         self.assertIn("no_healthy_alternate default night_migrate", self.h.history())
+        # Repeating night_migrate no-candidate lines stay out of events.log.
+        self.assertNotIn("no_healthy_alternate default night_migrate", self.h.events.read_text())
         # rate-drop is structural: candidate never entered admission probes
         self.assertEqual(self.probe_log().count("11:fast"), 3)
 
@@ -2037,6 +2098,54 @@ sys.stdout.write(db.get(sys.argv[2], "") if len(sys.argv) > 2 else "")
         self.assertEqual(ver("3.5.9"), 1)
         self.assertEqual(ver(""), 0)
 
+    def test_sg_log_routes_night_no_healthy_alternate_to_ram_only(self):
+        events = self.root / "events.log"
+        uptime = self.root / "uptime"
+        uptime.write_text("6000.00 1.00\n")
+        meminfo = self.root / "meminfo"
+        meminfo.write_text("MemAvailable:   81920 kB\n")
+        env = dict(
+            os.environ,
+            SG_STATE=str(self.root / "state"),
+            SG_POLICY=str(self.policy),
+            SG_PATH=BASE_PATH,
+            SG_UPTIME=str(uptime),
+            SG_MEMINFO=str(meminfo),
+            SG_PERSIST_LOG=str(events),
+        )
+        messages = [
+            "no_healthy_alternate default night_migrate",
+            "no_healthy_alternate gcloud_iap failover",
+            "no_healthy_alternate default upgrade",
+            "no_healthy_alternate default repatriate",
+            "committed night_migrate default 11->10",
+            "failed_verify unmanaged_rules_changed gcloud_iap:13->10",
+            "rolled_back gcloud_iap:13->10",
+        ]
+        code = "; ".join(f'sg_log "{m}"' for m in messages)
+        r = subprocess.run(["/bin/sh", "-c", f'. "{ROOT}/lib.sh"; {code}'],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        history = (self.root / "state" / "history").read_text()
+        events_text = events.read_text()
+        self.assertIn("no_healthy_alternate default night_migrate", history)
+        self.assertNotIn("no_healthy_alternate default night_migrate", events_text)
+        for msg in messages[1:]:
+            self.assertIn(msg, history)
+            self.assertIn(msg, events_text)
+        # Persistent events.log remains bounded to 200 lines.
+        self.assertLessEqual(len(events_text.splitlines()), 200)
+        # RAM history remains bounded to 100 lines even under repeated night noise.
+        loop = ('i=0; while [ "$i" -lt 120 ]; do '
+                'sg_log "no_healthy_alternate default night_migrate"; i=$((i+1)); done')
+        r = subprocess.run(["/bin/sh", "-c", f'. "{ROOT}/lib.sh"; {loop}'],
+                           env=env, capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        history_path = self.root / "state" / "history"
+        self.assertEqual(len(history_path.read_text().splitlines()), 100)
+        # Repeated night noise never reached events.log.
+        self.assertEqual(events.read_text(), events_text)
+
 
 
 
@@ -2171,6 +2280,9 @@ class CommitTests(unittest.TestCase):
         self.assertIn("failed_verify rule_outbound_gcloud_iap", events)
         self.assertIn("rolled_back", events)
         self.assertEqual((self.h.state / "nodes" / "id_8" / "quarantine_until").read_text().strip(), "7800")
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=rule_outbound_gcloud_iap", diff)
+        self.assertIn('["fss_gcloud_iap_domain","proxy19"]', diff)
 
     def test_xray_pid_change_fails_verification(self):
         before = self.h.get_db()
@@ -2178,12 +2290,161 @@ class CommitTests(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("failed_verify xray_pid_changed", self.h.events.read_text())
         self._assert_keys_restored(before)
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=xray_pid_changed", diff)
+        self.assertIn('["fss_default","proxy10"]', diff)
+        # Local mismatch only rolls back; it does not quarantine candidates.
+        self.assertFalse((self.h.state / "nodes" / "id_8" / "quarantine_until").exists())
+        self.assertFalse((self.h.state / "nodes" / "id_10" / "quarantine_until").exists())
+        self.assertNotIn("failed_candidate_quarantined", self.h.events.read_text())
 
     def test_unmanaged_rule_change_fails_verification(self):
+        before = self.h.get_db()
+        cfg = xray_config()
+        cfg["outbounds"][0]["settings"]["password"] = "TOPSECRET-unmanaged-diff"
+        self.h.write_xray(cfg)
         plan = [self.line("failover", "gcloud_iap", "19", "id_19", "8", "id_8")]
         r = self.execute(plan, extra_env={"MOCK_APPLY_CORRUPT_UNMANAGED": "1"})
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self._assert_keys_restored(before)
+        events = self.h.events.read_text()
+        self.assertIn("failed_verify unmanaged_rules_changed", events)
+        self.assertIn("rolled_back", events)
+        # Local unmanaged-rule drift must not quarantine the healthy candidate.
+        self.assertFalse((self.h.state / "nodes" / "id_8" / "quarantine_until").exists())
+        self.assertNotIn("failed_candidate_quarantined", events)
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=unmanaged_rules_changed", diff)
+        self.assertIn("summary=gcloud_iap:19->8", diff)
+        self.assertIn('--- removed_or_changed (before) ---\n["fss_internal_direct_site","direct"]', diff)
+        self.assertIn('--- added_or_changed (after) ---\n["fss_internal_direct_site","reject"]', diff)
+        self.assertNotIn("TOPSECRET-unmanaged-diff", diff)
+
+    def test_benign_hot_reload_reemit_passes_normalized_unmanaged_check(self):
+        cfg = json.loads(self.h.xray.read_text())
+        cfg["routing"]["rules"].insert(1, {
+            "type": "field", "ruleTag": "fss_internal_direct_ip",
+            "ip": ["198.51.100.0/24"], "outboundTag": "direct"})
+        self.h.write_xray(cfg)
+        before_raw = json.dumps(json.loads(self.h.xray.read_text())["routing"]["rules"], sort_keys=False)
+        plan = [self.line("night_migrate", "gcloud_iap", "19", "id_19", "10", "id_10",
+                          priority=4, reason="night_rate=1.2->0.3")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_REEMIT_BENIGN": "1"})
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        after = json.loads(self.h.xray.read_text())
+        after_rules = after["routing"]["rules"]
+        # Raw rule JSON really did change (key order and refreshed payload).
+        self.assertNotEqual(before_raw, json.dumps(after_rules, sort_keys=False))
+        gcloud = [x for x in after_rules if x.get("ruleTag") == "fss_gcloud_iap_domain"][0]
+        self.assertEqual(gcloud["outboundTag"], "proxy10")
+        self.assertIn("reload-refreshed.test", gcloud["domain"])
+        ip_rule = [x for x in after_rules if x.get("ruleTag") == "fss_internal_direct_ip"][0]
+        self.assertEqual(ip_rule["outboundTag"], "direct")
+        self.assertIn("192.0.2.0/24", ip_rule["ip"])
+        # Routing-relevant pairs and order are unchanged apart from the switch.
+        self.assertIn("committed gcloud_iap:19->10", self.h.events.read_text())
+        self.assertNotIn("failed_verify", self.h.events.read_text())
+        self.assertFalse((self.h.state / "nodes" / "id_10" / "quarantine_until").exists())
+        self.assertFalse((self.h.state / "last_verify_diff").exists())
+
+    def test_unmanaged_added_rule_fails_verification_without_quarantine(self):
+        plan = [self.line("failover", "gcloud_iap", "19", "id_19", "8", "id_8")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_UNMANAGED_MUTATION": "add"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        events = self.h.events.read_text()
+        self.assertIn("failed_verify unmanaged_rules_changed", events)
+        self.assertFalse((self.h.state / "nodes" / "id_8" / "quarantine_until").exists())
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=unmanaged_rules_changed", diff)
+        self.assertIn('["fss_rogue_domain","proxy10"]', diff)
+
+    def test_unmanaged_removed_rule_fails_verification_without_quarantine(self):
+        plan = [self.line("failover", "gcloud_iap", "19", "id_19", "8", "id_8")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_UNMANAGED_MUTATION": "remove"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("failed_verify unmanaged_rules_changed", self.h.events.read_text())
+        self.assertFalse((self.h.state / "nodes" / "id_8" / "quarantine_until").exists())
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn('--- removed_or_changed (before) ---\n["fss_internal_direct_site","direct"]', diff)
+
+    def test_unmanaged_rule_rename_fails_verification(self):
+        plan = [self.line("failover", "gcloud_iap", "19", "id_19", "8", "id_8")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_UNMANAGED_MUTATION": "rename"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("failed_verify unmanaged_rules_changed", self.h.events.read_text())
+        self.assertFalse((self.h.state / "nodes" / "id_8" / "quarantine_until").exists())
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn('--- removed_or_changed (before) ---\n["fss_internal_direct_site","direct"]', diff)
+        self.assertIn('--- added_or_changed (after) ---\n["fss_internal_direct_site_copy","direct"]', diff)
+
+    def test_dbus_rules_readback_mismatch_does_not_quarantine(self):
+        before = self.h.get_db()
+        plan = [self.line("failover", "gcloud_iap", "19", "id_19", "8", "id_8")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_CORRUPT_DBUS_RULES": "1"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        events = self.h.events.read_text()
+        self.assertIn("failed_verify dbus_rules_readback", events)
+        self.assertIn("rolled_back", events)
+        self.assertFalse((self.h.state / "nodes" / "id_8" / "quarantine_until").exists())
+        self.assertNotIn("failed_candidate_quarantined", events)
+        self._assert_keys_restored(before)
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=dbus_rules_readback", diff)
+        self.assertIn('["fss_gcloud_iap_domain","proxy8"]', diff)
+
+    def test_unmanaged_rule_reorder_fails_verification(self):
+        plan = [self.line("failover", "gcloud_iap", "19", "id_19", "8", "id_8")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_UNMANAGED_MUTATION": "reorder"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("failed_verify unmanaged_rules_changed", self.h.events.read_text())
+        self.assertFalse((self.h.state / "nodes" / "id_8" / "quarantine_until").exists())
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("order_changed=1", diff)
+
+    def test_verify_diff_is_bounded_and_secret_free(self):
+        cfg = xray_config()
+        cfg["outbounds"][0]["settings"]["password"] = "TOPSECRET-bounded-diff"
+        self.h.write_xray(cfg)
+        plan = [self.line("failover", "gcloud_iap", "19", "id_19", "8", "id_8")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_UNMANAGED_MUTATION": "many"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        diff = (self.h.state / "last_verify_diff").read_text()
+        lines = diff.splitlines()
+        self.assertLessEqual(len(lines), 120)
+        self.assertIn("before_count=10", diff)
+        self.assertIn("after_count=610", diff)
+        self.assertIn('["fss_bulk_0_domain","proxy10"]', diff)
+        self.assertNotIn('["fss_bulk_599_domain","proxy10"]', diff)
+        self.assertNotIn("TOPSECRET-bounded-diff", diff)
+
+    def test_default_outbound_failure_still_quarantines_candidate(self):
+        before = self.h.get_db()
+        plan = [self.line("failover", "default", "11", "id_11", "10", "id_10")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_SKIP_SOCKS_IN_UPDATE": "1"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        events = self.h.events.read_text()
+        self.assertIn("failed_verify default_outbound", events)
+        self.assertIn("failed_candidate_quarantined 10 id_10 until=7800", events)
+        self.assertIn("rolled_back", events)
+        self.assertEqual((self.h.state / "nodes" / "id_10" / "quarantine_until").read_text().strip(), "7800")
+        self._assert_keys_restored(before)
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=default_outbound", diff)
+        self.assertIn('["fss_socks_in","proxy11"]', diff)
+
+    def test_default_rule_mismatch_still_quarantines_candidate(self):
+        before = self.h.get_db()
+        plan = [self.line("failover", "default", "11", "id_11", "10", "id_10")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_SKIP_TAGS_UPDATE": "fss_default"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        events = self.h.events.read_text()
+        self.assertIn("failed_verify default_outbound", events)
+        self.assertIn("failed_candidate_quarantined 10 id_10 until=7800", events)
+        self.assertEqual((self.h.state / "nodes" / "id_10" / "quarantine_until").read_text().strip(), "7800")
+        self._assert_keys_restored(before)
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=default_outbound", diff)
+        self.assertIn('["fss_default","proxy11"]', diff)
 
     def test_loopback_biopsy_failure_rolls_back(self):
         before = self.h.get_db()
@@ -2195,6 +2456,8 @@ class CommitTests(unittest.TestCase):
         log = (self.h.root / "probe.log").read_text()
         self.assertEqual(log.count("8:fast"), 2)  # one settle retry
         self.assertEqual((self.h.state / "nodes" / "id_8" / "quarantine_until").read_text().strip(), "7800")
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=loopback_probe_8_1", diff)
 
     def test_loopback_probe_resource_skip_is_non_fatal(self):
         self.h.env["MOCK_PROBE_RESULTS"] = json.dumps({"8:fast": [[2, 0]]})
@@ -2241,6 +2504,27 @@ class CommitTests(unittest.TestCase):
         after = self.h.get_db()
         for key in DEFAULT_KEYS:
             self.assertEqual(after.get(key), before.get(key), key)
+        # Local live drift is not a candidate-specific failure.
+        self.assertFalse((self.h.state / "nodes" / "id_8" / "quarantine_until").exists())
+        self.assertNotIn("failed_candidate_quarantined", events)
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=live_mismatch", diff)
+
+    def test_malformed_post_apply_xray_still_saves_diff_and_rolls_back(self):
+        before = self.h.get_db()
+        plan = [self.line("failover", "gcloud_iap", "19", "id_19", "8", "id_8")]
+        r = self.execute(plan, extra_env={"MOCK_APPLY_CORRUPT_XRAY_JSON": "1"})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        events = self.h.events.read_text()
+        self.assertIn("failed_verify live_mismatch", events)
+        self.assertFalse((self.h.state / "nodes" / "id_8" / "quarantine_until").exists())
+        self.assertNotIn("failed_candidate_quarantined", events)
+        after = self.h.get_db()
+        for key in DEFAULT_KEYS:
+            self.assertEqual(after.get(key), before.get(key), key)
+        diff = (self.h.state / "last_verify_diff").read_text()
+        self.assertIn("reason=live_mismatch", diff)
+        self.assertIn("after_hash=unavailable", diff)
 
     def test_toctou_stamp_mismatch_skips_without_writes(self):
         before = self.h.get_db()

@@ -91,10 +91,10 @@ sg_hist() {
 sg_log() {
     local now mem msg pdir line
     msg=$*
-    # Night-migration no-candidate lines repeat every tick during 02:00-05:00;
-    # keep them in RAM history so they cannot evict real events from events.log.
+    # Repeating night-migration and repatriate no-candidate lines stay in RAM
+    # history so they cannot evict real events from events.log.
     case "$msg" in
-        "no_healthy_alternate "*" night_migrate")
+        "no_healthy_alternate "*" night_migrate"|"no_healthy_alternate "*" repatriate")
             sg_hist "$msg"
             return 0
             ;;

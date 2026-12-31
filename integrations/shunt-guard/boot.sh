@@ -9,7 +9,7 @@ cron_dir=${SG_CRONTAB_DIR:-/var/spool/cron/crontabs}
 name=fss_shunt_guard
 schedule_conf=${SG_BOOT_POLICY:-$home/policy.json}
 mins=${SG_CRON_MINUTES:-}
-if [ -z "$mins" ] && command -v jq >/dev/null 2>&1 && [ -r "$schedule_conf" ]; then
+if [ -z "$mins" ] && which jq >/dev/null 2>&1 && [ -r "$schedule_conf" ]; then
     mins=$(jq -r '.schedule.cron_minutes // empty' "$schedule_conf" 2>/dev/null || true)
 fi
 [ -n "$mins" ] || mins=1,6,11,16,21,26,31,36,41,46,51,56

@@ -41,7 +41,7 @@ else
 fi
 
 now=$(sg_clock)
-eval_start=$(sg_wall)
+eval_start=$(sg_clock)
 TAB=$(printf '\t')
 SEP=$(printf '\037')
 
@@ -51,11 +51,23 @@ rf_slope=$(sg_policy '.global.rate_factor.slope // 0.35')
 rf_min=$(sg_policy '.global.rate_factor.min // 0.75')
 rf_max=$(sg_policy '.global.rate_factor.max // 2.50')
 loaded_bonus=$(sg_policy '.global.loaded_bonus_pct // 10')
-score_ttl=$(sg_policy '.global.score_ttl_sec // 43200')
+esc_slope=$(sg_policy '.global.upgrade_rate_surcharge_slope // 0.20')
+esc_loaded_bonus=$(sg_policy '.global.upgrade_loaded_bonus_pct // 5')
+mem_unloaded_commit=$(sg_policy '.global.mem_unloaded_commit_min_kib // 65536')
+max_unloaded_per_batch=$(sg_policy '.global.max_unloaded_per_batch // 1')
+score_ttl=$(sg_policy '.global.score_ttl_sec // 10800')
 quarantine_sec=$(sg_policy '.global.quarantine_sec // 1800')
-degrade_cooldown=$(sg_policy '.global.degrade_cooldown_sec // 600')
+degrade_cooldown=$(sg_policy '.global.degrade_cooldown_sec // 1800')
 admit_passes=$(sg_policy '.global.admit_passes // 2')
-quarantine_admit_passes=$(sg_policy '.global.quarantine_admit_passes // 5')
+quarantine_admit_passes=$(sg_policy '.global.quarantine_admit_passes // 3')
+quarantine_probation=$(sg_policy '.global.quarantine_probation_sec // 7200')
+repatriate_retry_cd=$(sg_policy '.global.repatriate_retry_cooldown_sec // 1800')
+repatriate_max_score_pct=$(sg_policy '.global.repatriate_max_score_pct // 80')
+repatriate_bounce_window=$(sg_policy '.global.repatriate_bounce_window_sec // 7200')
+repatriate_max_after=$(sg_policy '.global.repatriate_max_after_sec // 10800')
+repatriate_bounce_reset=$(sg_policy '.global.repatriate_bounce_reset_sec // 21600')
+scan_max_rank=$(sg_policy '.global.candidate_scan_max_rank // 2')
+light_promote_on_slow=$(sg_policy 'if (.global | has("light_promote_on_slow")) and .global.light_promote_on_slow == false then 0 else 1 end')
 max_tick=$(sg_policy '.global.max_tick_seconds // 180')
 max_candidates=$(sg_policy '.global.candidate_max_per_tick // 3')
 max_targets=$(sg_policy '.global.max_active_targets // 8')
@@ -136,13 +148,10 @@ classify_tier() { # target id -> 0..4
         inp = index(" " primary " ", " " region " ") > 0;
         infb = index(" " fallback " ", " " region " ") > 0;
         testok = (tier == "test" && allowtest != "never");
-        if (inp) {
-            if (tier == "prod" && r <= maxn) { print 1; exit }
-            if ((tier == "prod" || testok) && r <= maxf) { print 2; exit }
-        } else if (infb) {
-            if (tier == "prod" && r <= maxn) { print 3; exit }
-            if ((tier == "prod" || testok) && r <= maxf) { print 4; exit }
-        }
+        if (inp && tier == "prod" && r <= maxn) { print 1; exit }
+        if (infb && tier == "prod" && r <= maxn) { print 2; exit }
+        if (inp && (tier == "prod" || testok) && r <= maxf) { print 3; exit }
+        if (infb && (tier == "prod" || testok) && r <= maxf) { print 4; exit }
         print 0;
     }'
 }
@@ -155,6 +164,42 @@ calc_E() { # score rate loaded(1/0)
         f = (loaded == 1) ? (100 - lb) / 100 : 1.0;
         print int(q * m * f);
     }'
+}
+
+calc_E_esc() { # score rate loaded(1/0)
+    awk -v q="$1" -v r="$2" -v loaded="$3" -v slope="$esc_slope" -v lb="$esc_loaded_bonus" 'BEGIN {
+        if (q + 0 <= 0) { print 999999999; exit }
+        extra = (r + 0 > 1.0) ? ((r + 0) - 1.0) : 0.0;
+        m = 1.0 + slope * extra;
+        f = (loaded == 1) ? (100 - lb) / 100.0 : 1.0;
+        print int(q * m * f);
+    }'
+}
+
+LAST_ECAND=0
+LAST_ECUR=0
+LAST_GAIN=0
+upgrade_gain_ok() { # ctier cscore crate cloaded ccur cur_rate cur_loaded g_t1 g_t2 g_std
+    local ct=$1 cs=$2 cr=$3 cl=$4 cc=$5 ur=$6 ul=$7 gt1=$8 gt2=$9 gstd
+    shift 9
+    gstd=$1
+    local g e_esc e_cand_std e_cur_std
+    if [ "$ct" = 1 ]; then g=$gt1; else g=$gt2; fi
+    e_esc=$(calc_E_esc "$cs" "$cr" "$cl")
+    LAST_ECAND=$e_esc
+    LAST_ECUR=$cc
+    LAST_GAIN=$g
+    if awk -v c="$e_esc" -v u="$cc" -v g="$g" 'BEGIN { exit !(c * 100 <= u * (100 - g)) }'; then
+        return 0
+    fi
+    if awk -v a="$cr" -v b="$ur" 'BEGIN { exit !((a + 0) < (b + 0)) }'; then
+        e_cand_std=$(calc_E "$cs" "$cr" "$cl")
+        e_cur_std=$(calc_E "$cc" "$ur" "$ul")
+        if awk -v c="$e_cand_std" -v u="$e_cur_std" -v g="$gstd" 'BEGIN { exit !(c * 100 <= u * (100 - g)) }'; then
+            return 0
+        fi
+    fi
+    return 1
 }
 
 rate_dropped() { # cur cand min_pct
@@ -186,8 +231,8 @@ probe_parse() {
     case "$PROBE_SCORE" in ''|*[!0-9]*) PROBE_SCORE=0 ;; esac
 }
 
-record_node_probe() { # id profile rc score
-    local id=$1 profile=$2 rc=$3 score=$4 ident dir t hs bo
+record_node_probe() { # id profile rc score [is_light]
+    local id=$1 profile=$2 rc=$3 score=$4 is_light=${5:-0} ident dir t hs bo
     ident=$(cat_ident "$id")
     [ -n "$ident" ] || return 0
     dir=$(node_dir "$ident")
@@ -207,8 +252,10 @@ record_node_probe() { # id profile rc score
     fi
     case "$rc" in
         0|3)
-            printf '0\n' > "$dir/hard_streak"
-            printf '0\n' > "$dir/backoff_until"
+            if [ "$is_light" = 0 ] && [ "$profile" != iap_head ]; then
+                printf '0\n' > "$dir/hard_streak"
+                printf '0\n' > "$dir/backoff_until"
+            fi
             ;;
         1)
             hs=$(sg_get "$dir/hard_streak" 0)
@@ -227,8 +274,8 @@ record_node_probe() { # id profile rc score
     esac
 }
 
-probe_cached() { # id profile; result in globals PROBE_RC/PROBE_OUT/PROBE_SCORE
-    local id=$1 profile=$2 ident key base rc=0
+probe_cached() { # id profile [is_light]; result in globals PROBE_RC/PROBE_OUT/PROBE_SCORE
+    local id=$1 profile=$2 is_light=${3:-0} ident key base rc=0
     ident=$(cat_ident "$id")
     PROBE_SCORE=0
     if [ -z "$ident" ]; then
@@ -248,13 +295,13 @@ probe_cached() { # id profile; result in globals PROBE_RC/PROBE_OUT/PROBE_SCORE
         printf '%s\n' "$rc" > "$base.rc"
         probe_parse "$PROBE_OUT"
         printf '%s\n' "$PROBE_SCORE" > "$base.score"
-        record_node_probe "$id" "$profile" "$rc" "$PROBE_SCORE"
+        record_node_probe "$id" "$profile" "$rc" "$PROBE_SCORE" "$is_light"
     fi
     probe_parse "$PROBE_OUT"
     return 0
 }
 
-probe_fresh() { # id profile; always a new probe (admission rounds / rechecks)
+probe_fresh() { # id profile; always a new single probe (rechecks / background scan)
     local id=$1 profile=$2 ident key rc=0 out
     ident=$(cat_ident "$id")
     PROBE_SCORE=0
@@ -270,7 +317,28 @@ probe_fresh() { # id profile; always a new probe (admission rounds / rechecks)
     "$SG_PROBE_RUNNER" "$id" "$profile" > "$out" 2>/dev/null || rc=$?
     PROBE_RC=$rc
     probe_parse "$out"
-    record_node_probe "$id" "$profile" "$rc" "$PROBE_SCORE"
+    record_node_probe "$id" "$profile" "$rc" "$PROBE_SCORE" 0
+    return 0
+}
+
+probe_admit() { # id profile passes; single probe_runner invocation for consecutive admission rounds
+    local id=$1 profile=$2 passes=${3:-1} ident key rc=0 out deadline
+    ident=$(cat_ident "$id")
+    PROBE_SCORE=0
+    if [ -z "$ident" ]; then
+        PROBE_RC=2
+        PROBE_OUT=/dev/null
+        return 0
+    fi
+    key=$(node_key "$ident")
+    PROBE_SEQ=$((PROBE_SEQ + 1))
+    out="$SG_STATE/round/f.$key.$profile.$PROBE_SEQ.out"
+    PROBE_OUT="$out"
+    deadline=$((eval_start + max_tick))
+    SG_PROBE_DEADLINE="$deadline" "$SG_PROBE_RUNNER" "$id" "$profile" "$passes" > "$out" 2>/dev/null || rc=$?
+    PROBE_RC=$rc
+    probe_parse "$out"
+    record_node_probe "$id" "$profile" "$rc" "$PROBE_SCORE" 0
     return 0
 }
 
@@ -284,6 +352,19 @@ write_state_tsv() { # profile
             "$(sg_get "$dir/backoff_until" 0)" "$(sg_get "$dir/quarantine_until" 0)" \
             "$(sg_get "$dir/cooldown_until" 0)" >> "$st"
     done
+}
+
+note_emergency_bounce() { # target epoch
+    local bt=$1 bepoch=$2 last_rep base_after cur_eff next_eff
+    last_rep=$(tget "$bt" last_repatriate_epoch 0)
+    if [ "$last_rep" -gt 0 ] && [ $((bepoch - last_rep)) -le "$repatriate_bounce_window" ]; then
+        base_after=$(cfg_get "$bt" repatriate_after_sec 3600)
+        cur_eff=$(tget "$bt" repatriate_eff_after 0)
+        [ "$cur_eff" -ge "$base_after" ] || cur_eff=$base_after
+        next_eff=$((cur_eff * 2))
+        [ "$next_eff" -le "$repatriate_max_after" ] || next_eff=$repatriate_max_after
+        sg_put "$(tstate_dir "$bt")/repatriate_eff_after" "$next_eff"
+    fi
 }
 
 finalize_pending() { # target live_id live_ident
@@ -324,19 +405,40 @@ finalize_pending() { # target live_id live_ident
                 else
                     tput emergency_auto 1
                     tput emergency_since "$epoch"
+                    note_emergency_bounce "$t" "$epoch"
                 fi
                 ;;
-            upgrade|night_migrate)
+            upgrade)
                 if [ -n "$from_ident" ]; then
                     cd_until=$(n_get "$from_ident" cooldown_until 0)
                     [ "$cd_until" -ge $((epoch + degrade_cooldown)) ] || cd_until=$((epoch + degrade_cooldown))
                     n_put "$from_ident" cooldown_until "$cd_until"
                 fi
-                [ "$act" = night_migrate ] && tput night_last_switch "$epoch"
+                to_tier=$(classify_tier "$t" "$to_id")
+                if [ "$to_tier" = 1 ]; then
+                    tput emergency_auto 0
+                    tput emergency_since 0
+                else
+                    tput emergency_auto 1
+                    tput emergency_since "$epoch"
+                    note_emergency_bounce "$t" "$epoch"
+                fi
+                ;;
+            night_migrate)
+                if [ -n "$from_ident" ]; then
+                    cd_until=$(n_get "$from_ident" cooldown_until 0)
+                    [ "$cd_until" -ge $((epoch + degrade_cooldown)) ] || cd_until=$((epoch + degrade_cooldown))
+                    n_put "$from_ident" cooldown_until "$cd_until"
+                fi
+                tput night_last_switch "$epoch"
+                tput repatriate_eff_after 0
+                tput last_repatriate_epoch 0
                 ;;
             repatriate)
                 tput emergency_auto 0
                 tput emergency_since 0
+                tput last_repatriate_epoch "$epoch"
+                tput repatriate_last_attempt 0
                 ;;
         esac
         if [ "$to_loaded" = 0 ]; then
@@ -350,14 +452,15 @@ finalize_pending() { # target live_id live_ident
 }
 
 budget_left() {
-    [ $(( $(sg_wall) - eval_start )) -lt "$max_tick" ]
+    [ $(( $(sg_clock) - eval_start )) -lt "$max_tick" ]
 }
 
 attempt_action() { # target action live_id live_ident actionable [force_removed]
     local t=$1 act=$2 live_id=$3 live_ident=$4 actionable=$5 force_removed=${6:-0}
     local primary fallback deny maxn maxf allowtest full_profile cid cident region tier rate
     local maxcand tried=0 abort=0 line ctier ce cloaded crate cid2 cident2 cq
-    local admit_need need p ok quntil cscore ecand ccur ecur need_gain cur_rate cur_loaded
+    local admit_need need ok quntil cscore ecand ccur ecur need_gain cur_rate cur_loaded
+    local allow_fb_upgrade g_t1 g_t2 g_std prof_max_score prev_ccur recheck_suffix
     local rq now_epoch elapsed recheck lr_act lr_ts rcd
     if [ "$actionable" = 0 ]; then
         lr_act=$(tget "$t" last_recommend_action "")
@@ -380,6 +483,10 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
     maxn=$(cfg_get "$t" max_normal_rate 1.5)
     maxf=$(cfg_get "$t" max_failover_rate 2.0)
     allowtest=$(cfg_get "$t" allow_test_tier failover_only)
+    allow_fb_upgrade=$(jq -r --arg t "$t" 'if .targets[$t].upgrade_allow_fallback_normal == true then 1 else 0 end' "$SG_POLICY")
+    g_t1=$(cfg_get "$t" upgrade_min_q_gain_pct 25)
+    g_t2=$(cfg_get "$t" upgrade_fallback_min_q_gain_pct 30)
+    g_std=$(cfg_get "$t" upgrade_min_gain_pct 35)
     full_profile=$(cfg_get "$t" probe_profile fast)
     cur_rate=$(cat_field "$live_id" 7); [ -n "$cur_rate" ] || cur_rate=1.0
     cur_loaded=$(cat_field "$live_id" 10); [ -n "$cur_loaded" ] || cur_loaded=0
@@ -388,6 +495,7 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
     awk -F "$TAB" -v OFS="$TAB" -v action="$act" -v cur="$live_id" -v now="$now" \
         -v primary="$primary" -v fallback="$fallback" -v deny="$deny" \
         -v maxn="$maxn" -v maxf="$maxf" -v allowtest="$allowtest" \
+        -v allow_fb_upgrade="$allow_fb_upgrade" \
         -v rf_base="$rf_base" -v rf_slope="$rf_slope" -v rf_min="$rf_min" -v rf_max="$rf_max" \
         -v lb="$loaded_bonus" -v ttl="$score_ttl" '
         NR == FNR {
@@ -409,15 +517,16 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
             infb = index(" " fallback " ", " " region " ") > 0;
             testok = (tier == "test" && allowtest != "never");
             tt = 0;
-            if (inp) {
-                if (tier == "prod" && rate <= maxn) tt = 1;
-                else if (action == "failover" && (tier == "prod" || testok) && rate <= maxf) tt = 2;
-            } else if (infb) {
-                if (tier == "prod" && rate <= maxn) tt = 3;
-                else if (action == "failover" && (tier == "prod" || testok) && rate <= maxf) tt = 4;
-            }
+            if (inp && tier == "prod" && rate <= maxn) tt = 1;
+            else if (infb && tier == "prod" && rate <= maxn) tt = 2;
+            else if (action == "failover" && inp && (tier == "prod" || testok) && rate <= maxf) tt = 3;
+            else if (action == "failover" && infb && (tier == "prod" || testok) && rate <= maxf) tt = 4;
             if (tt == 0) next;
-            if (action != "failover" && tt != 1) next;
+            if (action == "upgrade") {
+                if (!(tt == 1 || (allow_fb_upgrade == 1 && tt == 2))) next;
+            } else if (action != "failover" && tt != 1) {
+                next;
+            }
             fresh = (sc > 0 && se > 0 && (now - se) <= ttl);
             e = 999999999;
             if (fresh) {
@@ -431,11 +540,14 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
 
     while IFS=$TAB read -r ctier ce cloaded crate cid cident cq <&3; do
         [ -n "$cid" ] || continue
-        tried=$((tried + 1))
-        [ "$tried" -le "$max_candidates" ] || break
         if ! budget_left; then
             sg_log "eval_budget_exhausted $t $act"
             break
+        fi
+        # Zero-cost pre-filters do NOT consume the candidate probe budget.
+        if [ "$cloaded" = 0 ] && [ "$(sg_mem_avail)" -lt "$mem_unloaded_commit" ]; then
+            sg_log "skip_unloaded_memory $t $cid"
+            continue
         fi
         if [ "$act" != failover ] && [ "$cloaded" = 0 ]; then
             local last_r
@@ -445,14 +557,20 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
                 continue
             fi
         fi
-
         if [ "$act" = night_migrate ] && ! rate_dropped "$cur_rate" "$crate" "$night_rate_drop"; then
             sg_log "skip_marginal $t $cid rate_not_lower"
             continue
         fi
 
-        # admission: consecutive strict passes now
+        tried=$((tried + 1))
+        [ "$tried" -le "$max_candidates" ] || break
+
+        # admission: consecutive strict passes now (with probation expiry & rehabilitation)
         quntil=$(n_get "$cident" quarantine_until 0)
+        if [ "$quntil" -gt 0 ] && [ "$now" -gt $((quntil + quarantine_probation)) ]; then
+            n_put "$cident" quarantine_until 0
+            quntil=0
+        fi
         need=$admit_passes
         [ "$quntil" -gt 0 ] && need=$quarantine_admit_passes
         if [ "$act" = repatriate ]; then
@@ -460,37 +578,47 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
             rh=$(cfg_get "$t" repatriate_healthy_ticks 3)
             [ "$rh" -gt "$need" ] && need=$rh
         fi
-        ok=1
-        p=0
-        while [ "$p" -lt "$need" ]; do
+        if ! budget_left; then
+            sg_log "eval_budget_exhausted $t $act"
+            abort=1; break
+        fi
+        probe_admit "$cid" "$full_profile" "$need"
+        if [ "$PROBE_RC" = 2 ]; then
             if ! budget_left; then
                 sg_log "eval_budget_exhausted $t $act"
-                abort=1; ok=0
-                break
+                abort=1; break
             fi
-            probe_fresh "$cid" "$full_profile"
-            if [ "$PROBE_RC" = 2 ]; then
-                sg_log "skipped_probe $t admit $cid"
-                ok=0
-                break
-            fi
-            if [ "$PROBE_RC" != 0 ]; then
-                n_put "$cident" quarantine_until "$((now + quarantine_sec))"
-                sg_log "failed_admit $t $cid rc=$PROBE_RC"
-                ok=0
-                break
-            fi
-            p=$((p + 1))
-        done
-        if [ "$abort" = 1 ]; then break; fi
-        if [ "$ok" != 1 ]; then continue; fi
+            sg_log "skipped_probe $t admit $cid"
+            continue
+        fi
+        if [ "$PROBE_RC" != 0 ]; then
+            n_put "$cident" quarantine_until "$((now + quarantine_sec))"
+            sg_log "failed_admit $t $cid rc=$PROBE_RC"
+            continue
+        fi
+        # Rehabilitation: passing all admission rounds immediately clears quarantine.
+        [ "$quntil" -gt 0 ] && n_put "$cident" quarantine_until 0
 
-        cscore=$(node_score "$cident" "$full_profile")
+        cscore=$PROBE_SCORE
+        if [ "$cscore" -le 0 ]; then
+            cscore=$(node_score "$cident" "$full_profile")
+        fi
         if [ "$cscore" -le 0 ]; then
             sg_log "failed_admit $t $cid invalid_score"
             continue
         fi
         ecand=$(calc_E "$cscore" "$crate" "$cloaded")
+
+        if [ "$act" = repatriate ]; then
+            prof_max_score=$(jq -r --arg p "$full_profile" '.slo[$p].max_score // 0' "$SG_POLICY" 2>/dev/null || echo 0)
+            case "$prof_max_score" in ''|*[!0-9]*) prof_max_score=0 ;; esac
+            if [ "$prof_max_score" -gt 0 ] &&
+                ! awk -v s="$cscore" -v m="$prof_max_score" -v p="$repatriate_max_score_pct" \
+                    'BEGIN { exit !(s * 100 <= m * p) }'; then
+                sg_log "skip_marginal $t $cid repatriate score=$cscore max=$prof_max_score pct=${repatriate_max_score_pct}%"
+                continue
+            fi
+        fi
 
         if [ "$act" != failover ]; then
             ccur=$(node_score "$live_ident" "$full_profile")
@@ -516,17 +644,27 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
             ecur=$(calc_E "$ccur" "$cur_rate" "$cur_loaded")
             need_gain=0
             case "$act" in
-                upgrade) need_gain=$(cfg_get "$t" upgrade_min_gain_pct 35) ;;
-                night_migrate) need_gain=$night_gain ;;
-                repatriate) need_gain=0 ;;
+                upgrade)
+                    if ! upgrade_gain_ok "$ctier" "$cscore" "$crate" "$cloaded" "$ccur" "$cur_rate" "$cur_loaded" "$g_t1" "$g_t2" "$g_std"; then
+                        sg_log "skip_marginal $t $cid cand=$LAST_ECAND cur=$LAST_ECUR need=${LAST_GAIN}%"
+                        continue
+                    fi
+                    ecand=$LAST_ECAND
+                    ecur=$LAST_ECUR
+                    need_gain=$LAST_GAIN
+                    ;;
+                night_migrate)
+                    need_gain=$night_gain
+                    if ! awk -v c="$ecand" -v u="$ecur" -v g="$need_gain" \
+                        'BEGIN { exit !(c * 100 <= u * (100 - g)) }'; then
+                        sg_log "skip_marginal $t $cid cand=$ecand cur=$ecur need=${need_gain}%"
+                        continue
+                    fi
+                    ;;
+                repatriate)
+                    need_gain=0
+                    ;;
             esac
-            if [ "$act" != repatriate ]; then
-                if ! awk -v c="$ecand" -v u="$ecur" -v g="$need_gain" \
-                    'BEGIN { exit !(c * 100 <= u * (100 - g)) }'; then
-                    sg_log "skip_marginal $t $cid cand=$ecand cur=$ecur need=${need_gain}%"
-                    continue
-                fi
-            fi
         else
             ccur=0
             ecur=0
@@ -534,6 +672,9 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
         fi
 
         # recheck the old path before switching
+        prev_ccur=$ccur
+        recheck_suffix=""
+        recheck_cont=0
         if [ "$act" = failover ] && [ "$force_removed" = 1 ]; then
             :
         else
@@ -556,24 +697,30 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
                 ;;
             upgrade)
                 if [ "$PROBE_RC" = 0 ]; then
+                    local need_slow new_ss
+                    need_slow=$(cfg_get "$t" slow_streak_need 3)
+                    new_ss=$((need_slow - 1))
+                    [ "$new_ss" -lt 0 ] && new_ss=0
                     tput fail_streak 0
-                    tput slow_streak 0
-                    tput healthy_ticks 1
+                    tput slow_streak "$new_ss"
+                    tput healthy_ticks 0
                     sg_log "recheck_recovered $t $live_id"
                     abort=1
                 elif [ "$PROBE_RC" = 2 ]; then
                     sg_log "recheck_skipped $t $live_id"
                     abort=1
                 elif [ "$PROBE_RC" = 1 ]; then
-                    sg_log "abort_switch $t current_hard_failed"
-                    abort=1
+                    ccur=$prev_ccur
+                    recheck_suffix=";recheck_rc1"
                 else
                     ccur=$(node_score "$live_ident" "$full_profile")
-                    ecur=$(calc_E "$ccur" "$cur_rate" "$cur_loaded")
-                    if [ "$ccur" -le 0 ] || ! awk -v c="$ecand" -v u="$ecur" -v g="$need_gain" \
-                        'BEGIN { exit !(c * 100 <= u * (100 - g)) }'; then
-                        sg_log "skip_marginal $t $cid recheck cand=$ecand cur=$ecur"
-                        abort=1
+                    if [ "$ccur" -le 0 ] || ! upgrade_gain_ok "$ctier" "$cscore" "$crate" "$cloaded" "$ccur" "$cur_rate" "$cur_loaded" "$g_t1" "$g_t2" "$g_std"; then
+                        sg_log "skip_marginal $t $cid recheck cand=$LAST_ECAND cur=$LAST_ECUR"
+                        recheck_cont=1
+                    else
+                        ecand=$LAST_ECAND
+                        ecur=$LAST_ECUR
+                        need_gain=$LAST_GAIN
                     fi
                 fi
                 ;;
@@ -593,8 +740,8 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
                 ;;
             repatriate)
                 if [ "$PROBE_RC" = 1 ]; then
-                    sg_log "abort_switch $t current_hard_failed"
-                    abort=1
+                    ccur=$prev_ccur
+                    recheck_suffix=";recheck_rc1"
                 elif [ "$PROBE_RC" = 2 ]; then
                     sg_log "recheck_skipped $t $live_id"
                     abort=1
@@ -604,13 +751,14 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
         fi
         fi
         if [ "$abort" = 1 ]; then break; fi
+        if [ "$recheck_cont" = 1 ]; then continue; fi
 
         # selected
         local prio reason from_ident_out
         case "$act" in
-            failover) prio=1; reason="fail_streak=$(tget "$t" fail_streak 0)" ;;
-            repatriate) prio=2; reason="emergency_since=$(tget "$t" emergency_since 0)" ;;
-            upgrade) prio=3; reason="slow_streak=$(tget "$t" slow_streak 0)" ;;
+            failover) prio=1; reason="fail_streak=$(tget "$t" fail_streak 0)${recheck_suffix}" ;;
+            repatriate) prio=2; reason="emergency_since=$(tget "$t" emergency_since 0)${recheck_suffix}" ;;
+            upgrade) prio=3; reason="slow_streak=$(tget "$t" slow_streak 0)${recheck_suffix}" ;;
             night_migrate) prio=4; reason="night_rate=${cur_rate}->${crate}" ;;
             *) prio=9; reason="$act" ;;
         esac
@@ -636,28 +784,33 @@ profile_rank() {
     case "$1" in
         fast) echo 1 ;;
         google_light|ai_light|docker_light) echo 2 ;;
-        iap_full) echo 3 ;;
+        default_full|docker_full|iap_full) echo 3 ;;
         *) echo 9 ;;
     esac
 }
 
-# Background cursor: when every target is healthy and memory allows, probe one
-# candidate that lacks a fresh score for the lightest profile that can use it.
+# Background cursor: when every active target is healthy and memory allows, probe one
+# candidate that lacks a fresh score for the lightest allowed profile (<= scan_max_rank).
 maybe_scan_candidate() {
-    local t id ident prof best best_rank rk line count cursor idx pl
+    local t id ident prof best best_rank rk line count cursor idx pl tmode
     [ "$tick" = full ] || return 0
     [ -s "$plan_all" ] && return 0
-    [ -e "$SG_STATE/hold" ] && return 0
+    budget_left || return 0
+    [ -e "$SG_STATE/hold" ] || [ -e "$SG_LEGACY_STATE/hold" ] && return 0
     interval=$(sg_policy '.global.candidate_scan_interval_sec // 1200')
     last=$(sg_get "$SG_STATE/last_candidate_scan" 0)
     if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$interval" ]; then return 0; fi
     for t in $targets; do
+        tmode=$(jq -r --arg t "$t" '.targets[$t].mode // .global.default_mode // "off"' "$SG_POLICY")
+        [ "$tmode" = off ] && continue
         [ "$(tget "$t" fail_streak 0)" -eq 0 ] || return 0
         [ "$(tget "$t" slow_streak 0)" -eq 0 ] || return 0
     done
     [ "$(sg_mem_avail)" -ge "$(sg_policy '.global.mem_spawn_min_kib // 49152')" ] || return 0
     : > "$SG_STATE/round/scan.active"
     for t in $targets; do
+        tmode=$(jq -r --arg t "$t" '.targets[$t].mode // .global.default_mode // "off"' "$SG_POLICY")
+        [ "$tmode" = off ] && continue
         tget "$t" active_id "" >> "$SG_STATE/round/scan.active"
     done
     : > "$SG_STATE/round/scan.candidates"
@@ -674,9 +827,12 @@ maybe_scan_candidate() {
         best=""
         best_rank=99
         for t in $targets; do
+            tmode=$(jq -r --arg t "$t" '.targets[$t].mode // .global.default_mode // "off"' "$SG_POLICY")
+            [ "$tmode" = off ] && continue
             [ "$(classify_tier "$t" "$id")" = 1 ] || continue
             prof=$(cfg_get "$t" probe_profile fast)
             rk=$(profile_rank "$prof")
+            [ "$rk" -le "$scan_max_rank" ] || continue
             if [ "$rk" -lt "$best_rank" ]; then
                 best=$prof
                 best_rank=$rk
@@ -686,7 +842,6 @@ maybe_scan_candidate() {
         [ "$(node_score "$ident" "$best")" -gt 0 ] && continue
         printf '%s\t%s\t%s\n' "$id" "$ident" "$best" >> "$SG_STATE/round/scan.candidates"
     done
-    [ -s "$SG_STATE/round/scan.candidates" ] || return 0
     [ -s "$SG_STATE/round/scan.candidates" ] || return 0
     cursor=$(sg_get "$SG_STATE/candidate_cursor" 0)
     line=$(awk -F "$TAB" -v c="$cursor" '$1 + 0 > c + 0 { print; exit }' "$SG_STATE/round/scan.candidates")
@@ -705,8 +860,10 @@ maybe_scan_candidate() {
 }
 
 # ---------------------------------------------------------------------------
-# main per-target loop
+# Phase 1: probe all enabled active targets and queue eligible actions
 # ---------------------------------------------------------------------------
+actions_file="$SG_STATE/round/actions.tsv"
+: > "$actions_file"
 for t in $targets; do
     cfg_mode=$(jq -r --arg t "$t" '.targets[$t].mode // .global.default_mode // "off"' "$SG_POLICY")
     [ "$cfg_mode" = off ] && continue
@@ -857,7 +1014,10 @@ EOF
 
     # ---- subscription node removed: immediate failover ----
     if [ "$forced_failover" = 1 ]; then
-        attempt_action "$t" failover "$live_id" "${live_ident:-$expect}" "$actionable" 1 || :
+        qa_id=${live_id:--}
+        qa_ident=${live_ident:-$expect}
+        [ -n "$qa_ident" ] || qa_ident="-"
+        printf '1\tfailover\t%s\t%s\t%s\t%s\t1\t-\n' "$t" "$qa_id" "$qa_ident" "$actionable" >> "$actions_file"
         continue
     fi
 
@@ -886,6 +1046,9 @@ EOF
         tput last_switch "$now"
         tput switched_from "$recorded_id"
         tput night_last_switch "$now"
+        tput repatriate_eff_after 0
+        tput last_repatriate_epoch 0
+        tput repatriate_last_attempt 0
     elif [ -n "$recorded_id" ] && [ "$recorded_id" != "$live_id" ] && { [ -z "$recorded_ident" ] || [ "$recorded_ident" != "$live_ident" ]; }; then
         sg_log "manual_switch $t $recorded_id->$live_id"
         tput active_id "$live_id"
@@ -898,25 +1061,38 @@ EOF
         tput last_switch "$now"
         tput switched_from "$recorded_id"
         tput night_last_switch "$now"
+        tput repatriate_eff_after 0
+        tput last_repatriate_epoch 0
+        tput repatriate_last_attempt 0
     else
         tput active_id "$live_id"
         tput active_identity "$live_ident"
     fi
 
+    emerg=$(tget "$t" emergency_auto 0)
+    last_rep=$(tget "$t" last_repatriate_epoch 0)
+    if [ "$emerg" = 0 ] && [ "$last_rep" -gt 0 ] && [ $((now - last_rep)) -ge "$repatriate_bounce_reset" ]; then
+        tput repatriate_eff_after 0
+        tput last_repatriate_epoch 0
+    fi
+
     profile=$probe_profile
     is_light=0
     if [ "$tick" = light ] && [ -n "$light_profile" ] && [ "$light_profile" != "$probe_profile" ]; then
-        profile=$light_profile
-        is_light=1
+        if [ "$light_promote_on_slow" != 1 ] || [ "$(tget "$t" slow_streak 0)" -eq 0 ]; then
+            profile=$light_profile
+            is_light=1
+        fi
     fi
-    probe_cached "$live_id" "$profile"
+    probe_cached "$live_id" "$profile" "$is_light"
+    sg_hist "probe $t $live_id $profile rc=$PROBE_RC score=$PROBE_SCORE"
     case "$PROBE_RC" in
         2)
             sg_log "skipped_probe $t $live_id $profile"
             continue
             ;;
         0)
-            # A lightweight iap_head pass never clears full-profile fail/slow streaks.
+            # A lightweight pass never clears full-profile fail/slow streaks.
             if [ "$is_light" = 0 ]; then
                 tput fail_streak 0
                 tput slow_streak 0
@@ -947,26 +1123,70 @@ EOF
     emerg_since=$(tget "$t" emergency_since 0)
     night_last=$(tget "$t" night_last_switch 0)
 
-    act=""
+    qa_id=${live_id:--}
+    qa_ident=${live_ident:--}
     if [ "$fs" -ge "$(cfg_get "$t" fail_streak_need 2)" ] &&
         { [ "$last_switch" = 0 ] || [ $((now - last_switch)) -ge "$(cfg_get "$t" failover_cooldown_sec 600)" ]; }; then
-        act=failover
-    elif [ "$emerg" = 1 ] && [ "$emerg_since" -gt 0 ] &&
-        [ $((now - emerg_since)) -ge "$(cfg_get "$t" repatriate_after_sec 3600)" ] &&
-        [ "$(classify_tier "$t" "$live_id")" != 1 ]; then
-        act=repatriate
-    elif [ "$ss" -ge "$(cfg_get "$t" slow_streak_need 3)" ] &&
-        { [ "$last_switch" = 0 ] || [ $((now - last_switch)) -ge "$(cfg_get "$t" upgrade_cooldown_sec 1800)" ]; }; then
-        act=upgrade
-    elif [ "$night_on" = 1 ] && sg_list_has "$t" "$night_targets" &&
-        sg_in_night_window && [ "$ht" -ge "$night_healthy" ] &&
-        { [ "$last_switch" = 0 ] || [ $((now - last_switch)) -ge "$night_dwell" ]; } &&
-        { [ "$night_last" = 0 ] || [ $((now - night_last)) -ge "$night_cd" ]; }; then
-        act=night_migrate
+        printf '1\tfailover\t%s\t%s\t%s\t%s\t0\t-\n' "$t" "$qa_id" "$qa_ident" "$actionable" >> "$actions_file"
+    elif [ "$is_light" = 0 ]; then
+        rep_base=$(cfg_get "$t" repatriate_after_sec 3600)
+        rep_eff=$(tget "$t" repatriate_eff_after 0)
+        [ "$rep_eff" -ge "$rep_base" ] || rep_eff=$rep_base
+        rep_last=$(tget "$t" repatriate_last_attempt 0)
+        rep_ready=0
+        if [ "$rep_last" = 0 ] || [ $((now - rep_last)) -ge "$repatriate_retry_cd" ]; then
+            rep_ready=1
+        fi
+        can_rep=0
+        if [ "$emerg" = 1 ] && [ "$emerg_since" -gt 0 ] &&
+            [ $((now - emerg_since)) -ge "$rep_eff" ] &&
+            [ "$(classify_tier "$t" "$live_id")" != 1 ] &&
+            [ "$rep_ready" = 1 ]; then
+            can_rep=1
+        fi
+        can_upg=0
+        if [ "$ss" -ge "$(cfg_get "$t" slow_streak_need 3)" ] &&
+            { [ "$last_switch" = 0 ] || [ $((now - last_switch)) -ge "$(cfg_get "$t" upgrade_cooldown_sec 1800)" ]; }; then
+            can_upg=1
+        fi
+        if [ "$can_rep" = 1 ]; then
+            fb_act="-"
+            [ "$can_upg" = 1 ] && fb_act=upgrade
+            printf '2\trepatriate\t%s\t%s\t%s\t%s\t0\t%s\n' "$t" "$qa_id" "$qa_ident" "$actionable" "$fb_act" >> "$actions_file"
+        elif [ "$can_upg" = 1 ]; then
+            printf '3\tupgrade\t%s\t%s\t%s\t%s\t0\t-\n' "$t" "$qa_id" "$qa_ident" "$actionable" >> "$actions_file"
+        elif [ "$night_on" = 1 ] && sg_list_has "$t" "$night_targets" &&
+            sg_in_night_window && [ "$ht" -ge "$night_healthy" ] &&
+            { [ "$last_switch" = 0 ] || [ $((now - last_switch)) -ge "$night_dwell" ]; } &&
+            { [ "$night_last" = 0 ] || [ $((now - night_last)) -ge "$night_cd" ]; }; then
+            printf '4\tnight_migrate\t%s\t%s\t%s\t%s\t0\t-\n' "$t" "$qa_id" "$qa_ident" "$actionable" >> "$actions_file"
+        fi
     fi
-    [ -n "$act" ] || continue
-    attempt_action "$t" "$act" "$live_id" "$live_ident" "$actionable" || :
 done
+
+# ---------------------------------------------------------------------------
+# Phase 2: execute queued actions in strict priority order
+# ---------------------------------------------------------------------------
+if [ -s "$actions_file" ]; then
+    LC_ALL=C sort -t "$TAB" -k1,1n -k3,3 "$actions_file" > "$SG_STATE/round/actions.sorted"
+    while IFS=$TAB read -r a_prio a_act t a_id a_ident a_actionable a_force a_fb <&4; do
+        [ -n "$t" ] || continue
+        [ "$a_id" = "-" ] && a_id=""
+        [ "$a_ident" = "-" ] && a_ident=""
+        if ! budget_left; then
+            sg_log "eval_budget_exhausted $t $a_act"
+            break
+        fi
+        if attempt_action "$t" "$a_act" "$a_id" "$a_ident" "$a_actionable" "$a_force"; then
+            :
+        elif [ "$a_act" = repatriate ]; then
+            tput repatriate_last_attempt "$now"
+            if [ "$a_fb" = upgrade ] && budget_left; then
+                attempt_action "$t" upgrade "$a_id" "$a_ident" "$a_actionable" 0 || :
+            fi
+        fi
+    done 4< "$SG_STATE/round/actions.sorted"
+fi
 
 maybe_scan_candidate
 
@@ -998,17 +1218,31 @@ if [ -s "$plan_all" ]; then
               | [ ("__rule_" + ($rule.id | tostring)), ($nid | tostring) ] | @tsv )' "$rules_json" 2>/dev/null || true
     }
     make_target_ids() { # [plan]
-        local pf=${1:-}
+        local pf=${1:-} def def_up cur_def
         {
             rule_targets_tsv
             def=$(dbus get ss_basic_shunt_default_node 2>/dev/null || true)
-            case "$def" in ''|*[!0-9]*) ;; *) printf '%s\t%s\n' "$default_key" "$def" ;; esac
+            def_up=$(printf '%s' "$def" | tr 'a-z' 'A-Z')
+            case "$def_up" in
+                DIRECT|REJECT) ;;
+                *)
+                    if sg_uint "$def"; then
+                        printf '%s\t%s\n' "$default_key" "$def"
+                    else
+                        cur_def=$(dbus get fss_node_current 2>/dev/null || true)
+                        sg_uint "$cur_def" && printf '%s\t%s\n' "$default_key" "$cur_def"
+                    fi
+                    ;;
+            esac
         } > "$SG_STATE/round/target_ids.tsv"
         if [ -n "$pf" ] && [ -s "$pf" ]; then
             awk -F "$TAB" 'NR == FNR { to[$3] = $6; next } { id = ($1 in to) ? to[$1] : $2; if (id ~ /^[0-9]+$/) print id }'                 "$pf" "$SG_STATE/round/target_ids.tsv" | LC_ALL=C sort -u | wc -l | tr -d ' '
         else
             awk -F "$TAB" '$2 ~ /^[0-9]+$/ { print $2 }' "$SG_STATE/round/target_ids.tsv" | LC_ALL=C sort -u | wc -l | tr -d ' '
         fi
+    }
+    unloaded_count() {
+        awk -F "$TAB" '($8 == 0 && !($2 == "reconcile" && $4 == $6)) { seen[$6] = 1 } END { n = 0; for (k in seen) n++; print n }' "$1"
     }
     trim_file="$SG_STATE/round/plan.trimmed"
     cp "$SG_STATE/round/plan.sorted" "$trim_file"
@@ -1018,6 +1252,13 @@ if [ -s "$plan_all" ]; then
         dt=$(awk -F "$TAB" -v n="$drop" 'NR == n { print $2 " " $3 }' "$trim_file")
         awk -F "$TAB" -v n="$drop" 'NR != n' "$trim_file" > "$trim_file.tmp" && mv "$trim_file.tmp" "$trim_file"
         sg_log "plan_trimmed $dt max_active_targets=$max_targets"
+    done
+    while [ "$(unloaded_count "$trim_file")" -gt "$max_unloaded_per_batch" ]; do
+        drop=$(awk -F "$TAB" 'BEGIN { maxp = -1; line = 0 } ($8 == 0 && !($2 == "reconcile" && $4 == $6)) { v = $1 + 0; if (v >= maxp) { maxp = v; line = NR } } END { if (line) print line }' "$trim_file")
+        [ -n "$drop" ] || break
+        dt=$(awk -F "$TAB" -v n="$drop" 'NR == n { print $2 " " $3 }' "$trim_file")
+        awk -F "$TAB" -v n="$drop" 'NR != n' "$trim_file" > "$trim_file.tmp" && mv "$trim_file.tmp" "$trim_file"
+        sg_log "plan_trimmed $dt max_unloaded_per_batch=$max_unloaded_per_batch"
     done
     cp "$trim_file" "$plan_file"
     if [ "$action" = auto ]; then

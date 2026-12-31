@@ -49,7 +49,9 @@ def region_of($name; $p):
 def tier_of($name; $p):
     if ($name | test($p.test_tier_regex; "i")) then "test" else "prod" end;
 def rate_of($name; $p):
-    (($name | match($p.rate_regex; "i")) // null) as $m
+    (($name | match("([0-9]+(?:\\.[0-9]+)?)\\s*(?:倍率|倍)"; "i"))
+     // ($name | match($p.rate_regex; "i"))
+     // null) as $m
     | if $m != null then ($m.captures[0].string | tonumber) else 1.0 end;
 def ex_ids($p):
     ($p.global.exclude_identities // []) as $g

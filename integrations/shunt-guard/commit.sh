@@ -20,6 +20,7 @@ SEP=$(printf '\037')
 DEFAULT_KEYS="ss_basic_shunt_rules ss_basic_shunt_custom_presets ss_basic_shunt_default_node ss_basic_shunt_default_node_identity fss_node_current fss_node_current_identity ssconf_basic_node ss_basic_shunt_rule_ts"
 mem_loaded=$(sg_policy '.global.mem_loaded_min_kib // 24576')
 mem_spawn=$(sg_policy '.global.mem_spawn_min_kib // 49152')
+mem_unloaded_commit=$(sg_policy '.global.mem_unloaded_commit_min_kib // 65536')
 max_targets=$(sg_policy '.global.max_active_targets // 8')
 cold_fallback=$(sg_policy '.global.allow_cold_fallback // "never"')
 quarantine_sec=$(sg_policy '.global.quarantine_sec // 1800')
@@ -103,6 +104,7 @@ if [ -e "$SG_LOCK" ] && [ ! -w "$SG_LOCK" ]; then skip lock_unavailable; fi
 exec 5>"$SG_LOCK"
 flock -n 5 || skip busy
 
+[ ! -e "$SG_STATE/hold" ] && [ ! -e "$SG_LEGACY_STATE/hold" ] || skip precondition_hold
 [ "$(dbus get ss_basic_enable 2>/dev/null || true)" = 1 ] || skip precondition_disabled
 [ "$(dbus get ss_basic_mode 2>/dev/null || true)" = 7 ] || skip precondition_mode
 [ "$(dbus get ss_basic_shunt_hot_reload 2>/dev/null || true)" = 1 ] || skip precondition_hot_reload
@@ -202,7 +204,23 @@ count_active() {
             jq -r 'def en: if has("enabled") and .enabled != null then (.enabled | tostring) else "1" end;
                 .[] | select((en as $e | $e != "0" and $e != "false" and $e != "")) | (.target_node_id // "") | tostring | select(test("^[0-9]+$"))' "$tx/rules.before.json"
         fi
-        if [ -n "$def_line" ]; then echo "$def_to"; else dbus get ss_basic_shunt_default_node 2>/dev/null || true; fi
+        if [ -n "$def_line" ]; then
+            echo "$def_to"
+        else
+            def_val=$(dbus get ss_basic_shunt_default_node 2>/dev/null || true)
+            def_up=$(printf '%s' "$def_val" | tr 'a-z' 'A-Z')
+            case "$def_up" in
+                DIRECT|REJECT) ;;
+                *)
+                    if sg_uint "$def_val"; then
+                        echo "$def_val"
+                    else
+                        cur_val=$(dbus get fss_node_current 2>/dev/null || true)
+                        sg_uint "$cur_val" && echo "$cur_val"
+                    fi
+                    ;;
+            esac
+        fi
     } | awk '/^[0-9]+$/' | LC_ALL=C sort -u | wc -l | tr -d ' '
 }
 
@@ -262,7 +280,7 @@ is_loaded() {
     jq -e --arg t "proxy$1" 'any(.outbounds[]?; .tag == $t and .protocol == "socks" and .settings.servers[0].address == "127.0.0.1")' "$SG_XRAY" >/dev/null 2>&1
 }
 for id in $(awk -F "$TAB" '{ print $6 }' "$plan_ready" | LC_ALL=C sort -u); do
-    is_loaded "$id" || mem_req=$mem_spawn
+    is_loaded "$id" || mem_req=$mem_unloaded_commit
 done
 [ "$(sg_mem_avail)" -ge "$mem_req" ] || skip precondition_memory
 

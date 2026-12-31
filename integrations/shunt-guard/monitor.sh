@@ -46,6 +46,8 @@ mkdir -p "$SG_STATE" || exit 1
 exec 7>"$SG_STATE/lock"
 flock -n 7 || exit 0
 
+tick=${SG_TICK:-$(sg_tick_class)}
+
 [ ! -x "$here/anytls_guard.sh" ] || /bin/sh "$here/anytls_guard.sh" check 7>&- >/dev/null 2>&1 || :
 
 if [ "$(dbus get ss_basic_enable 2>/dev/null || true)" != 1 ]; then
@@ -62,7 +64,7 @@ if [ "$(dbus get ss_failover_enable 2>/dev/null || true)" = 1 ]; then
 fi
 if [ "$action" = auto ] &&
     jq -e '[.targets[] | (.mode // .global.default_mode // "off")] | any(. == "auto")' "$SG_POLICY" >/dev/null 2>&1; then
-    if command -v cru >/dev/null 2>&1 && cru l 2>/dev/null | grep -q '#fss_gcloud_quality#'; then
+    if which cru >/dev/null 2>&1 && cru l 2>/dev/null | grep -q '#fss_gcloud_quality#'; then
         sg_log "legacy_gcloud_conflict"
         exit 0
     fi
@@ -101,7 +103,6 @@ fi
     exit 1
 }
 
-tick=${SG_TICK:-$(sg_tick_class)}
 plan="$SG_STATE/plan.tsv"
 : > "$plan"
 erc=0

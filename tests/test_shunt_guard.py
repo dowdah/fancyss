@@ -314,6 +314,7 @@ sys.exit(0)
 import json, os, sys
 node = sys.argv[1] if len(sys.argv) > 1 else ""
 profile = sys.argv[2] if len(sys.argv) > 2 else "fast"
+passes = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 spec = json.loads(os.environ.get("MOCK_PROBE_RESULTS", "{{}}"))
 key = f"{{node}}:{{profile}}"
 entry = spec.get(key, [0, 1000])
@@ -322,25 +323,32 @@ try:
     counters = json.load(open(cp))
 except Exception:
     counters = {{}}
-if isinstance(entry[0], list):
-    idx = counters.get(key, 0)
-    counters[key] = idx + 1
-    json.dump(counters, open(cp, "w"))
-    rc, score = entry[min(idx, len(entry) - 1)]
-else:
-    rc, score = entry
-with open(os.environ["SG_PROBE_LOG"], "a") as fh:
-    fh.write(f"{{key}} rc={{rc}} score={{score}}\\n")
-if rc == 0:
-    print("g204_1 204 0.20 0.10")
-    print("g204_2 204 0.20 0.10")
-elif rc == 3:
-    print("g204_1 204 1.50 1.00")
-    print("g204_2 204 1.50 1.00")
-else:
-    print("g204_1 failed timeout")
-print(f"result {{rc}} {{score}} {{'pass' if rc == 0 else ('degraded' if rc == 3 else 'failed')}}")
-sys.exit(rc)
+max_score = 0
+for _ in range(passes):
+    if isinstance(entry[0], list):
+        idx = counters.get(key, 0)
+        counters[key] = idx + 1
+        json.dump(counters, open(cp, "w"))
+        rc, score = entry[min(idx, len(entry) - 1)]
+    else:
+        rc, score = entry
+    with open(os.environ["SG_PROBE_LOG"], "a") as fh:
+        fh.write(f"{{key}} rc={{rc}} score={{score}}\\n")
+    if rc == 0:
+        print("g204_1 204 0.20 0.10")
+        print("g204_2 204 0.20 0.10")
+    elif rc == 3:
+        print("g204_1 204 1.50 1.00")
+        print("g204_2 204 1.50 1.00")
+    else:
+        print("g204_1 failed timeout")
+    if rc != 0:
+        print(f"result {{rc}} {{score}} {{'degraded' if rc == 3 else 'failed'}}")
+        sys.exit(rc)
+    if int(score) > max_score:
+        max_score = int(score)
+print(f"result 0 {{max_score}} pass")
+sys.exit(0)
 """)
         write_exec(self.bin / "node-tool", f"""#!{PY}
 import json, os, sys
@@ -573,6 +581,18 @@ class CatalogTests(unittest.TestCase):
         self.assertNotIn("sensitive.example", raw)
         self.assertNotIn("pw-123", raw)
 
+    def test_explicit_rate_unit_beats_model_code_x(self):
+        nodes = [
+            {"id": "1", "identity": "a", "name": "JP-02X-0.3倍率", "protocol": "anytls"},
+            {"id": "2", "identity": "b", "name": "US-A-ANYTLS-1.5x", "protocol": "anytls"},
+            {"id": "3", "identity": "c", "name": "TW-2XNODE-0.8倍", "protocol": "anytls"},
+        ]
+        self.h.env["MOCK_NODES_JSON"] = json.dumps(nodes, ensure_ascii=False)
+        out = {n["id"]: n for n in self.catalog()["nodes"]}
+        self.assertEqual(out["1"]["rate"], 0.3)
+        self.assertEqual(out["2"]["rate"], 1.5)
+        self.assertEqual(out["3"]["rate"], 0.8)
+
     def test_loaded_port_filter_rejects_non_local_or_malformed_outbounds(self):
         self.h.write_xray({"outbounds": [
             {"tag": "proxy10", "protocol": "socks", "settings": {"servers": [{"address": "10.0.0.1", "port": 1}]}},
@@ -766,6 +786,110 @@ else:
         self.assertEqual(self.h.run_script("probes.sh", "80", "fast").returncode, 2)
         self.assertEqual(self.h.run_script("probes.sh", "19244", "nope").returncode, 2)
 
+    def test_default_full_pass_degraded_partial_and_cfdown_fallback(self):
+        # Healthy 384 KiB download: cfdown must NOT be called.
+        self.curl_log.write_text("")
+        self._curl("""case "$*" in
+            *generate_204*) echo "204 0 0 0.40 0.20" ;;
+            *googlechrome*) echo "206 0 393216 0.90 0.40" ;;
+            *speed.cloudflare.com/__down*) echo "200 0 262144 0.70 0.30" ;;
+        esac""")
+        r = self.probe("default_full")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # g1=0.40, g2=0.40, ttfb=0.40, body=0.50 -> 1000*(0.4+0.8+0.4+2.5)=4100
+        self.assertIn("result 0 4100 pass", r.stdout)
+        self.assertNotIn("__down", self.curl_log.read_text())
+
+        # Soft slow complete 206 (body=2.56s > 1.6s): rc=3 degraded, cfdown still skipped.
+        self.curl_log.write_text("")
+        self._curl("""case "$*" in
+            *generate_204*) echo "204 0 0 0.45 0.20" ;;
+            *googlechrome*) echo "206 0 393216 2.96 0.40" ;;
+            *speed.cloudflare.com/__down*) echo "200 0 262144 0.70 0.30" ;;
+        esac""")
+        r = self.probe("default_full")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("degraded", r.stdout)
+        self.assertNotIn("__down", self.curl_log.read_text())
+
+        # Partial-byte rc=28 timeout on gdown (code=206 && dl>0) + cfdown partial -> rc=3 degraded high Q.
+        self._curl("""case "$*" in
+            *generate_204*) echo "204 0 0 0.45 0.20" ;;
+            *googlechrome*) echo "206 0 262144 8.00 0.50"; exit 28 ;;
+            *speed.cloudflare.com/__down*) echo "200 0 131072 6.00 0.50"; exit 28 ;;
+        esac""")
+        r = self.probe("default_full")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("gdown_partial 206", r.stdout)
+        self.assertIn("cfdown_partial 200", r.stdout)
+        self.assertIn("result 3 ", r.stdout)
+        score = int([l for l in r.stdout.splitlines() if l.startswith("result ")][0].split()[2])
+        self.assertGreater(score, 50000)
+
+        # rc=28 with non-206 status (e.g. 502) or dl=0 is NOT partial download -> hard fail when cfdown also fails.
+        self._curl("""case "$*" in
+            *generate_204*) echo "204 0 0 0.45 0.20" ;;
+            *googlechrome*) echo "502 0 5000 8.00 0.50"; exit 28 ;;
+            *speed.cloudflare.com/__down*) exit 28 ;;
+        esac""")
+        r = self.probe("default_full")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("result 1 0 failed", r.stdout)
+
+        # Origin HTTP 404 on gdown + healthy cfdown -> 0 pass_fallback.
+        self._curl("""case "$*" in
+            *generate_204*) echo "204 0 0 0.40 0.20" ;;
+            *googlechrome*) echo "404 0 100 0.30 0.20" ;;
+            *speed.cloudflare.com/__down*) echo "200 0 262144 0.70 0.30" ;;
+        esac""")
+        r = self.probe("default_full")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        # cfdown body=0.40 -> body_eq=0.60 -> 1000*(0.4+0.8+0.3+3.0)=4500
+        self.assertIn("result 0 4500 pass_fallback", r.stdout)
+
+        # gdown partial timeout + healthy cfdown -> 3 degraded_gdown (Q_cf + 8000).
+        self._curl("""case "$*" in
+            *generate_204*) echo "204 0 0 0.40 0.20" ;;
+            *googlechrome*) echo "206 0 100000 8.00 0.50"; exit 28 ;;
+            *speed.cloudflare.com/__down*) echo "200 0 262144 0.70 0.30" ;;
+        esac""")
+        r = self.probe("default_full")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("result 3 12500 degraded_gdown", r.stdout)
+
+        # g204_1 fail-fast skips g204_2 and gdown; runs cp204 diagnostic.
+        self.curl_log.write_text("")
+        self._curl("""case "$*" in
+            *gstatic*) exit 28 ;;
+            *cp.cloudflare*) echo "204 0 0 0.30 0.20" ;;
+            *googlechrome*) echo "206 0 393216 0.90 0.40" ;;
+        esac""")
+        r = self.probe("default_full")
+        self.assertEqual(r.returncode, 1, r.stdout)
+        log_lines = self.curl_log.read_text().splitlines()
+        self.assertEqual(len(log_lines), 2, log_lines)
+        self.assertIn("gstatic", log_lines[0])
+        self.assertIn("cp.cloudflare", log_lines[1])
+
+    def test_docker_full_pass_and_degraded(self):
+        self._curl("""case "$*" in
+            *generate_204*) echo "204 0 0 0.40 0.20" ;;
+            *registry-1.docker.io*) echo "401 0 100 0.50 0.30" ;;
+            *googlechrome*) echo "206 0 393216 0.90 0.40" ;;
+        esac""")
+        r = self.probe("docker_full")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        # g1=0.40, docker=0.50, ttfb=0.40, body=0.50 -> 1000*(0.4+1.0+0.4+2.5)=4300
+        self.assertIn("result 0 4300 pass", r.stdout)
+        self._curl("""case "$*" in
+            *generate_204*) echo "204 0 0 0.40 0.20" ;;
+            *registry-1.docker.io*) echo "401 0 100 0.50 0.30" ;;
+            *googlechrome*) echo "206 0 393216 3.00 0.40" ;;
+        esac""")
+        r = self.probe("docker_full")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("degraded", r.stdout)
+
 
 class ProbeRunnerTests(unittest.TestCase):
     def setUp(self):
@@ -832,8 +956,9 @@ for _ in range(100):
     def mem(self, kib):
         self.h.meminfo.write_text(f"MemAvailable:   {kib} kB\n")
 
-    def runner(self, nid, profile="fast", env=None):
-        return self.h.run_script("probe_runner.sh", nid, profile, extra_env=env, timeout=15)
+    def runner(self, nid, profile="fast", passes=None, env=None):
+        args = [nid, profile] if passes is None else [nid, profile, str(passes)]
+        return self.h.run_script("probe_runner.sh", *args, extra_env=env, timeout=15)
 
     def test_loaded_node_uses_live_port_with_24m_threshold(self):
         self.mem(30720)
@@ -854,16 +979,65 @@ for _ in range(100):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertTrue(self.spawn_log.exists())
         self.assertIn("39672", self.curl_log.read_text())
-        # hold skips full bulk probes, pending/webtest/lock skips as rc 2
+        # hold skips full bulk probes (both primary and legacy hold), pending/webtest/lock skips as rc 2
         (self.h.state / "hold").touch()
-        self.assertEqual(self.runner("11", "iap_full").returncode, 0 if False else 2)
+        for bp in ("iap_full", "default_full", "docker_full"):
+            self.assertEqual(self.runner("11", bp).returncode, 2, bp)
         (self.h.state / "hold").unlink()
+        legacy = self.h.root / "legacy-hold"
+        legacy.mkdir(exist_ok=True)
+        (legacy / "hold").touch()
+        for bp in ("iap_full", "default_full", "docker_full"):
+            self.assertEqual(self.runner("11", bp, env={"SG_LEGACY_STATE": str(legacy)}).returncode, 2, bp)
         (self.h.hot_state / "pending").touch()
         self.assertEqual(self.runner("11").returncode, 2)
         (self.h.hot_state / "pending").unlink()
         self.h.env["MOCK_FLOCK_BUSY"] = "1"
         self.assertEqual(self.runner("11", env={"MOCK_FLOCK_BUSY": "1"}).returncode, 2)
         del self.h.env["MOCK_FLOCK_BUSY"]
+
+    def test_multi_pass_reuses_single_probe_anytls_and_reports_max_score(self):
+        self.mem(52000)
+        cnt = self.h.root / "cnt"
+        write_exec(self.h.bin / "curl-fancyss", f"""#!{PY}
+import os, sys
+cpath = {str(cnt)!r}
+n = int(open(cpath).read()) if os.path.exists(cpath) else 0
+n += 1
+open(cpath, "w").write(str(n))
+open({str(self.curl_log)!r}, "a").write(f"{{n}}\\n")
+# 6 calls = 3 fast passes (2 legs each); pass 2 is slower (0.35s) -> max score 1400
+if n in (3, 4):
+    print("204 0 0 0.35 0.10")
+else:
+    print("204 0 0 0.20 0.10")
+""")
+        r = self.runner("8", "fast", passes=3)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(len(self.spawn_log.read_text().splitlines()), 1)
+        self.assertEqual(len(self.curl_log.read_text().splitlines()), 6)
+        self.assertTrue(r.stdout.strip().endswith("result 0 1400 pass"), r.stdout)
+
+        # Early exit on pass 2 failure stops before pass 3.
+        self.spawn_log.unlink()
+        self.curl_log.unlink()
+        cnt.unlink()
+        write_exec(self.h.bin / "curl-fancyss", f"""#!{PY}
+import os, sys
+cpath = {str(cnt)!r}
+n = int(open(cpath).read()) if os.path.exists(cpath) else 0
+n += 1
+open(cpath, "w").write(str(n))
+open({str(self.curl_log)!r}, "a").write(f"{{n}}\\n")
+if n == 3:
+    sys.exit(28)
+print("204 0 0 0.20 0.10")
+""")
+        r = self.runner("8", "fast", passes=3)
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(len(self.spawn_log.read_text().splitlines()), 1)
+        # 2 legs (pass 1) + 1 fail-fast leg (pass 2) + 1 cp204 diagnostic = 4 calls
+        self.assertEqual(len(self.curl_log.read_text().splitlines()), 4)
 
     def test_vless_and_sidecar_mismatch_are_skipped(self):
         self.mem(52000)
@@ -1099,22 +1273,22 @@ class DriftAndManualTests(PolicyEvalBase):
     def test_observe_recommendation_runs_with_cooldown(self):
         self.modes = {t: "observe" for t in ("default", "ai_preserved", "gcloud_iap", "google_ai", "docker_hub_pull")}
         self.write_policy()
-        self.probes({"11:fast": [[1, 0]], "10:fast": [[0, 1000]]})
+        self.probes({"11:default_full": [[1, 0]], "10:default_full": [[0, 1000]]})
         self.at(6000)
         self.eval()
         self.at(6100)
         self.eval()
         self.assertIn("recommend default failover 11->10", self.h.history())
-        self.assertEqual(self.probe_log().count("10:fast"), 2)
+        self.assertEqual(self.probe_log().count("10:default_full"), 2)
         self.at(6200)
         self.eval()
         self.assertIn("recommend_cooldown default failover", self.h.history())
         self.assertNotIn("recommend_cooldown", self.h.events.read_text())
         self.assertIn("recommend default failover", self.h.events.read_text())
-        self.assertEqual(self.probe_log().count("10:fast"), 2)  # no fresh admission probes
+        self.assertEqual(self.probe_log().count("10:default_full"), 2)  # no fresh admission probes
         self.at(6700)
         self.eval()
-        self.assertEqual(self.probe_log().count("10:fast"), 4)  # cooldown 600s elapsed
+        self.assertEqual(self.probe_log().count("10:default_full"), 4)  # cooldown 600s elapsed
 
     def test_empty_target_id_with_identity_reconciles_via_sentinel(self):
         self.set_rules(lambda rules: [
@@ -1224,7 +1398,7 @@ class DriftAndManualTests(PolicyEvalBase):
 
     def test_default_direct_is_skipped_without_plan(self):
         self.set_default("DIRECT", "")
-        self.probes({"11:fast": [[1, 0], [1, 0], [1, 0]]})
+        self.probes({"11:default_full": [[1, 0], [1, 0], [1, 0]]})
         self.eval()
         plan = self.eval()
         self.assertEqual(plan, [])
@@ -1246,7 +1420,7 @@ class DriftAndManualTests(PolicyEvalBase):
     def test_observe_mode_never_emits_plan_or_pending(self):
         self.modes = {t: "observe" for t in ("default", "ai_preserved", "gcloud_iap", "google_ai", "docker_hub_pull")}
         self.write_policy()
-        self.probes({"11:fast": [[1, 0], [1, 0], [1, 0]]})
+        self.probes({"11:default_full": [[1, 0], [1, 0], [1, 0]]})
         self.eval()
         plan = self.eval()
         self.assertEqual(plan, [])
@@ -1336,7 +1510,7 @@ class GCloudSharedPoolTests(PolicyEvalBase):
         self.assertNotIn("8:iap_full", self.probe_log())
 
     def test_stale_score_is_not_used_for_ranking(self):
-        self.set_score("id_14", "iap_full", 100, epoch=50000 - 43201)  # stale
+        self.set_score("id_14", "iap_full", 100, epoch=50000 - 10801)  # stale
         self.set_score("id_10", "iap_full", 1000, epoch=50000)        # fresh E=855
         self.set_score("id_13", "iap_full", 1300, epoch=50000)        # fresh loaded E=1082
         self.probes({
@@ -1353,7 +1527,7 @@ class GCloudSharedPoolTests(PolicyEvalBase):
         self.assertNotIn("14:iap_full", self.probe_log())
 
     def test_score_ttl_boundary_is_still_fresh(self):
-        self.set_score("id_15", "iap_full", 100, epoch=60000 - 43200)
+        self.set_score("id_15", "iap_full", 100, epoch=60000 - 10800)
         self.probes({"19:iap_full": [[1, 0]] * 4, "15:iap_full": [[0, 100]]})
         self.at(60000)
         self.eval()
@@ -1362,6 +1536,8 @@ class GCloudSharedPoolTests(PolicyEvalBase):
         self.assertEqual(plan[0]["to_id"], "15")
 
     def test_light_iap_head_pass_preserves_full_streaks(self):
+        self._policy_opts["extra"] = lambda p: p["global"].update({"light_promote_on_slow": False})
+        self.write_policy()
         self.probes({"19:iap_full": [[3, 16000]], "19:iap_head": [[0, 0]]})
         self.at(6000)
         self.assertEqual(self.eval(tick="full"), [])
@@ -1371,6 +1547,33 @@ class GCloudSharedPoolTests(PolicyEvalBase):
         self.assertEqual(self.target_state("gcloud_iap", "slow_streak"), "1")
         self.assertEqual(self.target_state("gcloud_iap", "healthy_ticks"), "0")
         self.assertIn("19:iap_head", self.probe_log())
+
+    def test_light_tick_promotes_on_slow_and_blocks_non_failover_or_backoff_reset(self):
+        # With light_promote_on_slow=true (default), slow_streak>=1 promotes light tick to full.
+        self.probes({"19:iap_full": [[3, 16000]], "19:iap_head": [[0, 0]]})
+        self.at(6000)
+        self.assertEqual(self.eval(tick="full"), [])
+        self.assertEqual(self.target_state("gcloud_iap", "slow_streak"), "1")
+        self.at(6100)
+        self.assertEqual(self.eval(tick="light"), [])
+        self.assertEqual(self.target_state("gcloud_iap", "slow_streak"), "2")
+        self.assertNotIn("19:iap_head", self.probe_log())
+
+        # With light_promote_on_slow=false: light pass must NOT reset hard_streak/backoff_until
+        # and must NOT fire upgrade/repatriate/night_migrate even when slow_streak>=3.
+        self._policy_opts["extra"] = lambda p: p["global"].update({"light_promote_on_slow": False})
+        self.write_policy()
+        nd = self.h.state / "nodes" / "id_19"
+        nd.mkdir(parents=True, exist_ok=True)
+        (nd / "hard_streak").write_text("2\n")
+        (nd / "backoff_until").write_text("99999\n")
+        (self.h.state / "targets" / "gcloud_iap" / "slow_streak").write_text("3\n")
+        self.probes({"19:iap_head": [[0, 0]], "13:iap_full": [[0, 1000]]})
+        self.at(6200)
+        self.assertEqual(self.eval(tick="light"), [])
+        self.assertEqual(self.node_state("id_19", "hard_streak"), "2")
+        self.assertEqual(self.node_state("id_19", "backoff_until"), "99999")
+        self.assertNotIn("13:iap_full", self.probe_log())
 
     def test_light_iap_head_failures_trigger_failover(self):
         self.probes({
@@ -1418,7 +1621,7 @@ class NightMigrationTests(PolicyEvalBase):
              "google_ai": "off", "docker_hub_pull": "off"}
 
     def test_night_window_low_rate_migration_and_cooldown(self):
-        self.probes({"11:fast": [[0, 1000]], "10:fast": [[0, 800]]})
+        self.probes({"11:default_full": [[0, 1000]], "10:default_full": [[0, 800]]})
         self.at(6000, hour="03", minute="00")
         self.assertEqual(self.eval(), [])  # healthy_ticks=1 < 2
         self.assertEqual(self.target_state("default", "healthy_ticks"), "1")
@@ -1434,7 +1637,7 @@ class NightMigrationTests(PolicyEvalBase):
         self.assertIn("night_rate=1.0->0.3", l["reason"])
         self.assertEqual(l["score_cand"], "800")
         self.assertEqual(l["score_cur"], "1000")
-        self.assertEqual(self.probe_log().count("10:fast"), 2)  # admitted twice
+        self.assertEqual(self.probe_log().count("10:default_full"), 2)  # admitted twice
 
         # Apply; pending finalizes, records night cooldown + old node cooling.
         self.apply_plan(plan)
@@ -1443,7 +1646,7 @@ class NightMigrationTests(PolicyEvalBase):
         self.assertEqual(self.target_state("default", "active_id"), "10")
         self.assertEqual(self.target_state("default", "night_last_switch"), "6300")
         self.assertEqual(self.target_state("default", "last_switch"), "6300")
-        self.assertEqual(self.node_state("id_11", "cooldown_until"), str(6300 + 600))
+        self.assertEqual(self.node_state("id_11", "cooldown_until"), str(6300 + 1800))
         self.assertIn("committed night_migrate default 11->10", self.h.history())
         events = self.h.events.read_text()
         self.assertIn("committed night_migrate default 11->10", events)
@@ -1457,10 +1660,10 @@ class NightMigrationTests(PolicyEvalBase):
         # Repeating night_migrate no-candidate lines stay out of events.log.
         self.assertNotIn("no_healthy_alternate default night_migrate", self.h.events.read_text())
         # rate-drop is structural: candidate never entered admission probes
-        self.assertEqual(self.probe_log().count("11:fast"), 3)
+        self.assertEqual(self.probe_log().count("11:default_full"), 3)
 
     def test_outside_window_and_end_boundary_never_migrate(self):
-        self.probes({"11:fast": [[0, 1000]], "10:fast": [[0, 800]]})
+        self.probes({"11:default_full": [[0, 1000]], "10:default_full": [[0, 800]]})
         self.at(6000, hour="12", minute="00")
         self.eval()
         self.at(6300, hour="12", minute="05")
@@ -1470,7 +1673,7 @@ class NightMigrationTests(PolicyEvalBase):
         self.assertNotIn("night_migrate", self.h.history())
 
     def test_marginal_gain_candidate_skipped_without_quarantine(self):
-        self.probes({"11:fast": [[0, 1000]], "10:fast": [[0, 1200]]})
+        self.probes({"11:default_full": [[0, 1000]], "10:default_full": [[0, 1200]]})
         self.at(6000, hour="02", minute="30")
         self.eval()
         self.at(6300, hour="02", minute="35")
@@ -1479,10 +1682,10 @@ class NightMigrationTests(PolicyEvalBase):
         hist = self.h.history()
         self.assertIn("skip_marginal default 10 cand=1026 cur=990", hist)
         self.assertIsNone(self.node_state("id_10", "quarantine_until"))
-        self.assertEqual(self.probe_log().count("10:fast"), 2)
+        self.assertEqual(self.probe_log().count("10:default_full"), 2)
 
     def test_unhealthy_current_does_not_migrate(self):
-        self.probes({"11:fast": [[0, 1000], [1, 0]], "10:fast": [[0, 800]]})
+        self.probes({"11:default_full": [[0, 1000], [1, 0]], "10:default_full": [[0, 800]]})
         self.at(6000, hour="03", minute="00")
         self.eval()
         self.at(6300, hour="03", minute="05")
@@ -1517,7 +1720,7 @@ class NightMigrationTests(PolicyEvalBase):
         (td / "healthy_ticks").write_text("5\n")
         (td / "last_switch").write_text("0\n")
         (td / "night_last_switch").write_text("5900\n")
-        self.probes({"11:fast": [[0, 1000]], "10:fast": [[0, 800]]})
+        self.probes({"11:default_full": [[0, 1000]], "10:default_full": [[0, 800]]})
         boundary = 5900 + 21600
         self.at(boundary - 1, hour="03", minute="00")
         self.assertEqual(self.eval(), [])
@@ -1531,20 +1734,20 @@ class NightMigrationTests(PolicyEvalBase):
         nodes = NODES + [{"id": "21", "identity": "id_21",
                           "name": "TW-A-ANYTLS-0.5倍率", "protocol": "anytls"}]
         self.h.env["MOCK_NODES_JSON"] = json.dumps(nodes, ensure_ascii=False)
-        self.set_score("id_21", "fast", 500)  # TW 0.5x would be far cheaper but is Tier 3
-        self.probes({"11:fast": [[0, 1000]], "10:fast": [[0, 800]], "21:fast": [[0, 500]]})
+        self.set_score("id_21", "default_full", 500)  # TW 0.5x would be far cheaper but is Tier 2
+        self.probes({"11:default_full": [[0, 1000]], "10:default_full": [[0, 800]], "21:default_full": [[0, 500]]})
         self.at(6000, hour="03", minute="00")
         self.eval()
         self.at(6300, hour="03", minute="05")
         plan = self.eval()
         self.assertEqual(len(plan), 1, plan)
         self.assertEqual(plan[0]["to_id"], "10")
-        self.assertNotIn("21:fast", self.probe_log())
+        self.assertNotIn("21:default_full", self.probe_log())
 
     def test_night_migration_disabled_in_policy(self):
         self._policy_opts["extra"] = lambda p: p["night_migrate"].update({"enabled": False})
         self.write_policy()
-        self.probes({"11:fast": [[0, 1000]], "10:fast": [[0, 800]]})
+        self.probes({"11:default_full": [[0, 1000]], "10:default_full": [[0, 800]]})
         self.at(6000, hour="03", minute="00")
         self.eval()
         self.at(6300, hour="03", minute="05")
@@ -1552,7 +1755,7 @@ class NightMigrationTests(PolicyEvalBase):
         self.assertNotIn("night_migrate", self.h.history())
 
     def test_night_recheck_cancels_when_current_fails_then(self):
-        self.probes({"11:fast": [[0, 1000], [0, 1000], [1, 0]], "10:fast": [[0, 800]]})
+        self.probes({"11:default_full": [[0, 1000], [0, 1000], [1, 0]], "10:default_full": [[0, 800]]})
         self.at(6000, hour="03", minute="00")
         self.eval()
         self.at(6300, hour="03", minute="05")
@@ -1562,7 +1765,7 @@ class NightMigrationTests(PolicyEvalBase):
 
     def test_dwell_and_night_cooldown_guards(self):
         (self.h.state / "targets" / "default").mkdir(parents=True, exist_ok=True)
-        self.probes({"11:fast": [[0, 1000]], "10:fast": [[0, 800]]})
+        self.probes({"11:default_full": [[0, 1000]], "10:default_full": [[0, 800]]})
         # recent switch -> dwell guard blocks
         (self.h.state / "targets" / "default" / "last_switch").write_text("5900\n")
         (self.h.state / "targets" / "default" / "healthy_ticks").write_text("5\n")
@@ -1580,7 +1783,7 @@ class FailoverTests(PolicyEvalBase):
              "google_ai": "off", "docker_hub_pull": "off"}
 
     def test_failover_two_rounds_admission_recheck_and_finalize(self):
-        self.probes({"11:fast": [[1, 0]], "10:fast": [[0, 1200]]})
+        self.probes({"11:default_full": [[1, 0]], "10:default_full": [[0, 1200]]})
         self.at(6000)
         self.assertEqual(self.eval(), [])
         self.assertEqual(self.target_state("default", "fail_streak"), "1")
@@ -1594,8 +1797,8 @@ class FailoverTests(PolicyEvalBase):
         self.assertEqual(l["score_cur"], "0")
         self.assertIn("fail_streak=2", l["reason"])
         log = self.probe_log()
-        self.assertEqual(log.count("10:fast"), 2)
-        self.assertEqual(log.count("11:fast"), 3)  # 2 failures + recheck
+        self.assertEqual(log.count("10:default_full"), 2)
+        self.assertEqual(log.count("11:default_full"), 3)  # 2 failures + recheck
 
         self.apply_plan(plan)
         self.at(6400)
@@ -1611,7 +1814,7 @@ class FailoverTests(PolicyEvalBase):
         td = self.h.state / "targets" / "default"
         td.mkdir(parents=True, exist_ok=True)
         (td / "pending").write_text("failover\t11\tid_11\t10\tid_10\t0\t6000\treason\n")
-        self.probes({"11:fast": [[0, 1000]]})
+        self.probes({"11:default_full": [[0, 1000]]})
         self.at(6000)
         plan = self.eval()
         self.assertEqual(plan, [])
@@ -1622,7 +1825,7 @@ class FailoverTests(PolicyEvalBase):
         self.assertEqual(self.target_state("default", "active_id"), "11")
 
     def test_recheck_rc2_cancels_failover(self):
-        self.probes({"11:fast": [[1, 0], [1, 0], [2, 0]], "10:fast": [[0, 1200]]})
+        self.probes({"11:default_full": [[1, 0], [1, 0], [2, 0]], "10:default_full": [[0, 1200]]})
         self.at(6000)
         self.eval()
         self.at(6100)
@@ -1632,8 +1835,9 @@ class FailoverTests(PolicyEvalBase):
         self.assertEqual(self.target_state("default", "fail_streak"), "2")
 
     def test_candidate_admission_rc2_skips_without_quarantine(self):
-        self.probes({"11:fast": [[1, 0]], "10:fast": [[2, 0]],
-                     "4:fast": [[2, 0]], "12:fast": [[2, 0]]})
+        self.probes({"11:default_full": [[1, 0]], "10:default_full": [[2, 0]],
+                     "9:default_full": [[2, 0]], "8:default_full": [[2, 0]],
+                     "4:default_full": [[2, 0]]})
         self.at(6000)
         self.eval()
         self.at(6100)
@@ -1641,24 +1845,24 @@ class FailoverTests(PolicyEvalBase):
         self.assertEqual(plan, [])
         hist = self.h.history()
         self.assertIn("skipped_probe default admit 10", hist)
-        self.assertIn("skipped_probe default admit 4", hist)
+        self.assertIn("skipped_probe default admit 9", hist)
         self.assertIsNone(self.node_state("id_10", "quarantine_until"))
-        self.assertIsNone(self.node_state("id_4", "quarantine_until"))
+        self.assertIsNone(self.node_state("id_9", "quarantine_until"))
 
     def test_candidate_admission_rc2_tries_next_candidate(self):
-        self.probes({"11:fast": [[1, 0]], "10:fast": [[2, 0]], "4:fast": [[0, 1000]]})
+        self.probes({"11:default_full": [[1, 0]], "10:default_full": [[2, 0]], "9:default_full": [[0, 1000]]})
         self.at(6000)
         self.eval()
         self.at(6100)
         plan = self.eval()
         self.assertEqual(len(plan), 1, plan)
-        self.assertEqual(plan[0]["to_id"], "4")
+        self.assertEqual(plan[0]["to_id"], "9")  # loaded TW 1.1x (Tier 2) before JP-TEST (Tier 3)
         self.assertIn("skipped_probe default admit 10", self.h.history())
-        self.assertEqual(self.probe_log().count("4:fast"), 2)
+        self.assertEqual(self.probe_log().count("9:default_full"), 2)
         self.assertIsNone(self.node_state("id_10", "quarantine_until"))
 
     def test_recheck_recovered_cancels_failover(self):
-        self.probes({"11:fast": [[1, 0], [1, 0], [0, 1000]], "10:fast": [[0, 1200]]})
+        self.probes({"11:default_full": [[1, 0], [1, 0], [0, 1000]], "10:default_full": [[0, 1200]]})
         self.at(6000)
         self.eval()
         self.at(6100)
@@ -1670,7 +1874,7 @@ class FailoverTests(PolicyEvalBase):
         self.assertEqual(self.pending_files(), [])
 
     def test_resource_skip_preserves_streaks(self):
-        self.probes({"11:fast": [[1, 0], [2, 0], [1, 0]], "10:fast": [[0, 1200]]})
+        self.probes({"11:default_full": [[1, 0], [2, 0], [1, 0]], "10:default_full": [[0, 1200]]})
         self.at(6000)
         self.eval()
         self.assertEqual(self.target_state("default", "fail_streak"), "1")
@@ -1691,7 +1895,7 @@ class FailoverTests(PolicyEvalBase):
         (td / "last_switch").write_text("6000\n")
         (self.h.state / "nodes" / "id_11").mkdir(parents=True, exist_ok=True)
         (self.h.state / "nodes" / "id_11" / "quarantine_until").write_text("7800\n")
-        self.probes({"10:fast": [[1, 0]], "4:fast": [[0, 1000]], "12:fast": [[0, 1000]]})
+        self.probes({"10:default_full": [[1, 0]], "9:default_full": [[0, 1000]], "4:default_full": [[0, 1000]]})
         self.at(6300)
         self.assertEqual(self.eval(), [])  # within 600s failover cooldown
         self.at(6600)
@@ -1699,8 +1903,9 @@ class FailoverTests(PolicyEvalBase):
         self.assertEqual(len(plan), 1, plan)
         self.assertEqual(plan[0]["action"], "failover")
         self.assertEqual(plan[0]["from_id"], "10")
-        self.assertEqual(plan[0]["to_id"], "4")  # JP TEST 2.0x (Tier 2), 11 quarantined
-        self.assertNotIn("11:fast", self.probe_log())
+        self.assertEqual(plan[0]["to_id"], "9")  # loaded TW 1.1x (Tier 2) outranks JP-TEST (Tier 3)
+        self.assertNotIn("11:default_full", self.probe_log())
+        self.assertNotIn("4:default_full", self.probe_log())
         self.apply_plan(plan)
         self.at(6700)
         self.assertEqual(self.eval(), [])
@@ -1708,28 +1913,47 @@ class FailoverTests(PolicyEvalBase):
         self.assertEqual(self.target_state("default", "emergency_since"), "6600")
         self.assertEqual(self.node_state("id_10", "quarantine_until"), str(6600 + 1800))
 
-    def test_quarantined_candidate_requires_five_passes_then_resets(self):
-        (self.h.state / "nodes" / "id_10").mkdir(parents=True, exist_ok=True)
-        (self.h.state / "nodes" / "id_10" / "quarantine_until").write_text("5000\n")
-        self.probes({"11:fast": [[1, 0]], "10:fast": [[0, 1200]]})
+    def test_failover_reaches_tier3_only_after_tier2_blocked(self):
+        self.set_default("10", "id_10")
+        for ident in ("id_11", "id_8", "id_9"):
+            d = self.h.state / "nodes" / ident
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "quarantine_until").write_text("7800\n")
+        self.probes({"10:default_full": [[1, 0]], "4:default_full": [[0, 1000]]})
         self.at(6000)
         self.eval()
-        self.at(6100)
+        self.at(6600)
+        plan = self.eval()
+        self.assertEqual(len(plan), 1, plan)
+        self.assertEqual(plan[0]["to_id"], "4")  # JP TEST 2.0x (Tier 3) when JP/TW normal blocked
+
+    def test_quarantined_candidate_requires_three_passes_and_probation_expires(self):
+        (self.h.state / "nodes" / "id_10").mkdir(parents=True, exist_ok=True)
+        (self.h.state / "nodes" / "id_10" / "quarantine_until").write_text("5000\n")
+        self.probes({"11:default_full": [[1, 0]], "10:default_full": [[0, 1200]]})
+        self.at(6000)
+        self.eval()
+        self.at(6100)  # within 7200s probation window -> 3 passes, cleared immediately upon admission
         plan = self.eval()
         self.assertEqual(len(plan), 1, plan)
         self.assertEqual(plan[0]["to_id"], "10")
-        self.assertEqual(self.probe_log().count("10:fast"), 5)
-        self.apply_plan(plan)
-        self.at(6400)
-        self.assertEqual(self.eval(), [])
+        self.assertEqual(self.probe_log().count("10:default_full"), 3)
         self.assertEqual(self.node_state("id_10", "quarantine_until"), "0")
-        self.assertEqual(self.node_state("id_10", "cooldown_until"), "0")
+        # Also verify stale quarantine past probation window (now > quntil + 7200) resets to 2 passes.
+        (self.h.state / "nodes" / "id_10" / "quarantine_until").write_text("5000\n")
+        (self.h.state / "targets" / "default" / "pending").unlink(missing_ok=True)
+        (self.h.root / "probe.log").unlink(missing_ok=True)
+        self.at(12201)
+        plan2 = self.eval()
+        self.assertEqual(len(plan2), 1, plan2)
+        self.assertEqual(self.probe_log().count("10:default_full"), 2)
+        self.assertEqual(self.node_state("id_10", "quarantine_until"), "0")
 
     def test_backoff_thresholds_2h_6h_12h_without_alternates(self):
         only = json.dumps([NODES[10]], ensure_ascii=False)
         self.h.env["MOCK_NODES_JSON"] = only
         self.h.write_xray(xray_config({"11": 26334}))
-        self.probes({"11:fast": [[1, 0]]})
+        self.probes({"11:default_full": [[1, 0]]})
         self.at(6000)
         self.eval()
         self.assertIsNone(self.node_state("id_11", "backoff_until"))
@@ -1752,8 +1976,8 @@ class UpgradeTests(PolicyEvalBase):
     modes = {"default": "auto", "ai_preserved": "off", "gcloud_iap": "off",
              "google_ai": "off", "docker_hub_pull": "off"}
 
-    def test_three_slow_rounds_upgrade_with_35pct_gain_and_finalize(self):
-        self.probes({"11:fast": [[3, 1600]], "10:fast": [[0, 900]]})
+    def test_three_slow_rounds_upgrade_with_esc_gain_and_finalize(self):
+        self.probes({"11:default_full": [[3, 1600]], "10:default_full": [[0, 900]]})
         self.at(6000)
         self.assertEqual(self.eval(), [])
         self.assertEqual(self.target_state("default", "slow_streak"), "1")
@@ -1769,29 +1993,30 @@ class UpgradeTests(PolicyEvalBase):
         self.assertEqual(l["score_cand"], "900")
         self.assertEqual(l["score_cur"], "1600")
         self.assertIn("slow_streak=3", l["reason"])
-        self.assertEqual(self.probe_log().count("10:fast"), 2)
+        self.assertEqual(self.probe_log().count("10:default_full"), 2)
 
         self.apply_plan(plan)
         self.at(6300)
         self.assertEqual(self.eval(), [])
         self.assertEqual(self.target_state("default", "active_id"), "10")
         self.assertEqual(self.target_state("default", "last_switch"), "6120")
-        self.assertEqual(self.node_state("id_11", "cooldown_until"), str(6120 + 600))
+        self.assertEqual(self.node_state("id_11", "cooldown_until"), str(6120 + 1800))
         self.assertIn("committed upgrade default 11->10", self.h.history())
 
     def test_marginal_candidate_is_skipped_without_quarantine(self):
-        self.probes({"11:fast": [[3, 1600]], "10:fast": [[0, 1300]]})
+        self.probes({"11:default_full": [[3, 1600]], "10:default_full": [[0, 1300]],
+                     "9:default_full": [[0, 1500]], "8:default_full": [[0, 1500]]})
         for now in (6000, 6060, 6120):
             self.at(now)
             self.assertEqual(self.eval(), [])
-        self.assertIn("skip_marginal default 10 cand=1111 cur=1584 need=35%", self.h.history())
+        self.assertIn("skip_marginal default 10 cand=1300 cur=1600 need=25%", self.h.history())
         self.assertIsNone(self.node_state("id_10", "quarantine_until"))
-        self.assertEqual(self.probe_log().count("10:fast"), 2)
-        self.assertEqual(self.probe_log().count("11:fast"), 3)
+        self.assertEqual(self.probe_log().count("10:default_full"), 2)
+        self.assertEqual(self.probe_log().count("11:default_full"), 3)
         self.assertEqual(self.pending_files(), [])
 
     def test_healthy_probe_resets_slow_streak(self):
-        self.probes({"11:fast": [[3, 1600], [0, 1000], [3, 1600]]})
+        self.probes({"11:default_full": [[3, 1600], [0, 1000], [3, 1600]]})
         for now in (6000, 6060, 6120):
             self.at(now)
             self.assertEqual(self.eval(), [])
@@ -1800,12 +2025,13 @@ class UpgradeTests(PolicyEvalBase):
 
     def test_unloaded_candidate_respects_restart_cooldown_loaded_exempt(self):
         (self.h.state / "last_anytls_restart_switch").write_text("5700\n")
-        self.probes({"11:fast": [[3, 1600]], "10:fast": [[0, 900]]})
+        self.probes({"11:default_full": [[3, 1600]], "10:default_full": [[0, 900]],
+                     "9:default_full": [[0, 1500]]})
         for now in (6000, 6060, 6120):
             self.at(now)
             self.assertEqual(self.eval(), [])
         self.assertIn("skip_restart_cooldown default 10", self.h.history())
-        self.assertNotIn("10:fast", self.probe_log())
+        self.assertNotIn("10:default_full", self.probe_log())
         self.assertEqual(self.target_state("default", "slow_streak"), "3")
         # Once node 10 is already loaded in xray, the restart cooldown does not apply.
         self.h.write_xray(xray_config({"11": 26334, "10": 26350}))
@@ -1816,45 +2042,88 @@ class UpgradeTests(PolicyEvalBase):
         self.assertEqual(plan[0]["to_id"], "10")
         self.assertEqual(plan[0]["to_loaded"], "1")
 
-    def test_upgrade_recheck_recovered_cancels(self):
-        self.probes({"11:fast": [[3, 1600], [3, 1600], [3, 1600], [0, 1000]],
-                     "10:fast": [[0, 900]]})
+    def test_upgrade_recheck_recovered_decrements_slow_streak(self):
+        self.probes({"11:default_full": [[3, 1600], [3, 1600], [3, 1600], [0, 1000]],
+                     "10:default_full": [[0, 900]]})
         for now in (6000, 6060, 6120):
             self.at(now)
             plan = self.eval()
         self.assertEqual(plan, [])
         self.assertIn("recheck_recovered default 11", self.h.history())
-        self.assertEqual(self.target_state("default", "slow_streak"), "0")
-        self.assertEqual(self.target_state("default", "healthy_ticks"), "1")
+        self.assertEqual(self.target_state("default", "slow_streak"), "2")
+        self.assertEqual(self.target_state("default", "healthy_ticks"), "0")
 
-    def test_upgrade_recheck_hard_failure_aborts(self):
-        self.probes({"11:fast": [[3, 1600], [3, 1600], [3, 1600], [1, 0]],
-                     "10:fast": [[0, 900]]})
+    def test_upgrade_recheck_hard_failure_proceeds(self):
+        self.probes({"11:default_full": [[3, 1600], [3, 1600], [3, 1600], [1, 0]],
+                     "10:default_full": [[0, 900]]})
         for now in (6000, 6060, 6120):
             self.at(now)
             plan = self.eval()
-        self.assertEqual(plan, [])
-        self.assertIn("abort_switch default current_hard_failed", self.h.history())
+        self.assertEqual(len(plan), 1, plan)
+        self.assertEqual(plan[0]["to_id"], "10")
+        self.assertEqual(plan[0]["score_cur"], "1600")
+        self.assertIn(";recheck_rc1", plan[0]["reason"])
 
-    def test_upgrade_recheck_marginal_change_aborts(self):
-        self.probes({"11:fast": [[3, 1600], [3, 1600], [3, 1600], [3, 1000]],
-                     "10:fast": [[0, 900]]})
+    def test_upgrade_recheck_marginal_continues_to_next_candidate(self):
+        self.probes({"11:default_full": [[3, 1600], [3, 1600], [3, 1600], [3, 1000]],
+                     "10:default_full": [[0, 900]], "9:default_full": [[0, 500]]})
         for now in (6000, 6060, 6120):
             self.at(now)
             plan = self.eval()
-        self.assertEqual(plan, [])
-        self.assertIn("skip_marginal default 10 recheck cand=769 cur=990", self.h.history())
+        self.assertIn("skip_marginal default 10 recheck cand=900 cur=1000", self.h.history())
+        self.assertEqual(len(plan), 1, plan)
+        self.assertEqual(plan[0]["to_id"], "9")
 
     def test_upgrade_cooldown_after_recent_switch(self):
         td = self.h.state / "targets" / "default"
         td.mkdir(parents=True, exist_ok=True)
         (td / "slow_streak").write_text("3\n")
         (td / "last_switch").write_text("5900\n")
-        self.probes({"11:fast": [[3, 1600]], "10:fast": [[0, 900]]})
+        self.probes({"11:default_full": [[3, 1600]], "10:default_full": [[0, 900]]})
         self.at(6000)
         self.assertEqual(self.eval(), [])
         self.assertEqual(self.target_state("default", "slow_streak"), "4")
-        self.assertNotIn("10:fast", self.probe_log())
+        self.assertNotIn("10:default_full", self.probe_log())
+
+    def test_calc_e_esc_escapes_03x_and_blocks_jitter_and_memory_falls_through_to_loaded_tw(self):
+        # 10 (JP 0.3x loaded) @ 150 KiB/s (14250) -> 11 (JP 1.0x unloaded) @ 350 KiB/s (7131) escapes!
+        self.h.write_xray(xray_config({"10": 26350, "9": 26336}))
+        self.set_default("10", "id_10")
+        self.probes({"10:default_full": [[3, 14250]], "11:default_full": [[0, 7131]]})
+        for now in (6000, 6060, 6120):
+            self.at(now)
+            plan = self.eval()
+        self.assertEqual(len(plan), 1, plan)
+        self.assertEqual(plan[0]["to_id"], "11")
+
+        # Jitter 220 (10252) -> 300 (8011) (+21.9% < 25%) blocked; TW 9 (+24.3% < 30%) blocked.
+        (self.h.state / "targets" / "default" / "pending").unlink(missing_ok=True)
+        (self.h.state / "targets" / "default" / "slow_streak").write_text("2\n")
+        (self.h.root / "probe.log").unlink(missing_ok=True)
+        self.probes({"10:default_full": [[3, 10252]], "11:default_full": [[0, 8011]],
+                     "9:default_full": [[0, 8011]], "8:default_full": [[0, 8011]]})
+        self.at(6200)
+        self.assertEqual(self.eval(), [])
+        self.assertIn("skip_marginal default 11 cand=8011 cur=10252 need=25%", self.h.history())
+        self.assertIn("skip_marginal default 9 cand=7762 cur=10252 need=30%", self.h.history())
+
+        # MemAvailable = 55000 kB (< 64 MiB): skips unloaded 11 without probing, falls through to loaded TW 9 and sets emergency_auto=1!
+        self.h.meminfo.write_text("MemAvailable:   55000 kB\n")
+        (self.h.state / "targets" / "default" / "slow_streak").write_text("2\n")
+        (self.h.root / "probe.log").unlink(missing_ok=True)
+        self.probes({"10:default_full": [[3, 14250]], "11:default_full": [[0, 4000]], "9:default_full": [[0, 4069]]})
+        self.at(6300)
+        plan = self.eval()
+        self.assertEqual(len(plan), 1, plan)
+        self.assertEqual(plan[0]["to_id"], "9")
+        self.assertEqual(plan[0]["to_loaded"], "1")
+        self.assertNotIn("11:default_full", self.probe_log())
+        self.assertIn("skip_unloaded_memory default 11", self.h.history())
+        self.apply_plan(plan)
+        self.at(6400)
+        self.eval()
+        self.assertEqual(self.target_state("default", "emergency_auto"), "1")
+        self.assertEqual(self.target_state("default", "emergency_since"), "6300")
 
 
 class RepatriateTests(PolicyEvalBase):
@@ -1865,9 +2134,9 @@ class RepatriateTests(PolicyEvalBase):
         super().setUp()
         self.h.write_xray(xray_config({"8": 26338, "11": 26334}))
         self.set_default("8", "id_8")
-        self.set_score("id_10", "fast", 900)
-        self.set_score("id_11", "fast", 1000)
-        self.probes({"8:fast": [[0, 1000]], "10:fast": [[0, 1000]], "11:fast": [[0, 1000]]})
+        self.set_score("id_10", "default_full", 900)
+        self.set_score("id_11", "default_full", 1000)
+        self.probes({"8:default_full": [[0, 1000]], "10:default_full": [[0, 1000]], "11:default_full": [[0, 1000]]})
         td = self.h.state / "targets" / "default"
         td.mkdir(parents=True, exist_ok=True)
         (td / "emergency_auto").write_text("1\n")
@@ -1890,9 +2159,9 @@ class RepatriateTests(PolicyEvalBase):
         self.assertEqual((l["action"], l["priority"], l["target"]), ("repatriate", "2", "default"))
         self.assertEqual((l["from_id"], l["to_id"], l["to_ident"]), ("8", "10", "id_10"))
         self.assertIn("emergency_since=6000", l["reason"])
-        self.assertEqual(self.probe_log().count("10:fast"), 3)
-        self.assertEqual(self.probe_log().count("8:fast"), 4)  # 3 active checks + recheck
-        self.assertNotIn("11:fast", self.probe_log())
+        self.assertEqual(self.probe_log().count("10:default_full"), 3)
+        self.assertEqual(self.probe_log().count("8:default_full"), 4)  # 3 active checks + recheck
+        self.assertNotIn("11:default_full", self.probe_log())
         self.apply_plan(plan)
         self.at(9700)
         self.assertEqual(self.eval(), [])
@@ -1900,6 +2169,33 @@ class RepatriateTests(PolicyEvalBase):
         self.assertEqual(self.target_state("default", "active_id"), "10")
         self.assertEqual(self.target_state("default", "emergency_auto"), "0")
         self.assertEqual(self.target_state("default", "emergency_since"), "0")
+        self.assertEqual(self.target_state("default", "last_repatriate_epoch"), "9600")
+
+    def test_repatriate_healthy_margin_retry_cooldown_fallthrough_and_bounce_backoff(self):
+        # 10 (9000 > 80% of 10500 = 8400) and 11 (9000) fail repatriate margin gate;
+        # emergency node 8 is degraded (slow_streak=3, score 11000 so 9000 fails 25% gain on both 10 and loaded 11)
+        # -> repatriate fails, sets retry cooldown, and FALLS THROUGH to upgrade onto loaded TW 9 (1000)!
+        self.h.write_xray(xray_config({"8": 26338, "9": 26336, "11": 26334}))
+        (self.h.state / "targets" / "default" / "slow_streak").write_text("3\n")
+        self.probes({"8:default_full": [[3, 11000]], "10:default_full": [[0, 9000]],
+                     "11:default_full": [[0, 9000]], "9:default_full": [[0, 1000]]})
+        self.at(9600)
+        plan = self.eval()
+        self.assertEqual(len(plan), 1, plan)
+        self.assertEqual((plan[0]["action"], plan[0]["to_id"]), ("upgrade", "9"))
+        self.assertIn("repatriate score=9000 max=10500 pct=80%", self.h.history())
+        self.assertEqual(self.target_state("default", "repatriate_last_attempt"), "9600")
+        self.assertNotIn("no_healthy_alternate default repatriate", self.h.events.read_text())
+
+        # Bounce backoff: if target re-enters emergency within 7200s of last_repatriate_epoch,
+        # effective repatriate_after_sec doubles (3600 -> 7200 -> 10800).
+        td = self.h.state / "targets" / "default"
+        (td / "pending").write_text("failover\t10\tid_10\t8\tid_8\t1\t10000\tfail_streak=2\n")
+        (td / "last_repatriate_epoch").write_text("8000\n")
+        self.set_default("8", "id_8")
+        self.at(10100)
+        self.eval()
+        self.assertEqual(self.target_state("default", "repatriate_eff_after"), "7200")
 
     def test_current_already_tier1_is_not_repatriated(self):
         self.set_default("10", "id_10")
@@ -1927,11 +2223,12 @@ class PlanMergeTests(PolicyEvalBase):
              "gcloud_iap": "off", "google_ai": "off"}
 
     def test_failover_and_upgrade_merge_into_one_sorted_plan(self):
+        self.h.write_xray(xray_config({"11": 26334, "13": 26335, "9": 26336, "19": 26337, "8": 26338}))
         self.policy_mutate = lambda p: p["global"].update({"max_active_targets": 5})
         self.write_policy()
         self.probes({
-            "11:fast": [[1, 0], [2, 0], [1, 0], [1, 0]],
-            "10:fast": [[0, 1200]],
+            "11:default_full": [[1, 0], [2, 0], [1, 0], [1, 0]],
+            "10:default_full": [[0, 1200]],
             "9:docker_light": [[3, 1600]],
             "8:docker_light": [[0, 800]],
         })
@@ -1948,6 +2245,42 @@ class PlanMergeTests(PolicyEvalBase):
         self.assertEqual(len(self.pending_files()), 2)
         self.assertEqual(self.target_state("default", "fail_streak"), "2")
         self.assertEqual(self.target_state("docker_hub_pull", "slow_streak"), "3")
+
+    def test_max_unloaded_per_batch_trims_second_distinct_unloaded(self):
+        self.policy_mutate = lambda p: p["global"].update({"max_active_targets": 8, "max_unloaded_per_batch": 1})
+        self.write_policy()
+        self.probes({
+            "11:default_full": [[1, 0]],
+            "10:default_full": [[0, 1200]],
+            "9:docker_light": [[3, 1600]],
+            "8:docker_light": [[0, 800]],
+        })
+        for now in (6000, 6060, 6120):
+            self.at(now)
+            plan = self.eval()
+        self.assertEqual(len(plan), 1, plan)
+        self.assertEqual((plan[0]["target"], plan[0]["to_id"]), ("default", "10"))
+        self.assertIn("plan_trimmed upgrade docker_hub_pull max_unloaded_per_batch=1", self.h.history())
+
+    def test_two_phase_eval_prioritizes_gcloud_failover_and_tried_not_starved(self):
+        self.modes = {"default": "auto", "ai_preserved": "off", "gcloud_iap": "auto",
+                      "google_ai": "off", "docker_hub_pull": "off"}
+        self.policy_mutate = lambda p: p["global"].update({"max_active_targets": 8, "max_unloaded_per_batch": 2})
+        self.write_policy()
+        self.h.meminfo.write_text("MemAvailable:   55000 kB\n")  # skips unloaded nodes at zero cost
+        self.probes({
+            "19:iap_full": [[1, 0]],
+            "13:iap_full": [[0, 900]],
+            "11:default_full": [[3, 14000]],
+            "9:default_full": [[0, 4000]],
+        })
+        for now in (6000, 6060, 6120):
+            self.at(now)
+            plan = self.eval()
+        # Both targets find loaded nodes despite low memory skipping unloaded candidates before incrementing `tried`.
+        self.assertEqual([p["target"] for p in plan], ["gcloud_iap", "default"])
+        self.assertEqual([p["to_id"] for p in plan], ["13", "9"])
+        self.assertIn("probe default 11 default_full rc=3 score=14000", self.h.history())
 
     def test_unmanaged_enabled_rule_counts_toward_active_target_cap(self):
         db = self.h.get_db()
@@ -2020,10 +2353,21 @@ class CandidateScanTests(PolicyEvalBase):
 
         # Failing target suppresses background scanning.
         self.at(9900)
-        self.probes({"11:fast": [[1, 0]]})
+        self.probes({"11:default_full": [[1, 0]]})
         self.assertEqual(self.eval(tick="full"), [])
         self.assertEqual(self.probe_log().count("14:google_light"), 1)
         self.assertEqual(self.probe_log().count("15:google_light"), 0)
+
+    def test_bulk_profiles_are_never_background_scanned(self):
+        self.modes = {"default": "auto", "ai_preserved": "off", "gcloud_iap": "auto",
+                      "google_ai": "off", "docker_hub_pull": "off"}
+        self.write_policy()
+        self.at(6000)
+        self.assertEqual(self.eval(tick="full"), [])
+        log = self.probe_log()
+        self.assertNotIn("10:default_full", log)
+        self.assertNotIn("8:iap_full", log)
+        self.assertNotIn("14:iap_full", log)
 
     def test_low_memory_and_window_skip_scan(self):
         self.at(6000)
@@ -2130,7 +2474,11 @@ sys.stdout.write(db.get(sys.argv[2], "") if len(sys.argv) > 2 else "")
         events_text = events.read_text()
         self.assertIn("no_healthy_alternate default night_migrate", history)
         self.assertNotIn("no_healthy_alternate default night_migrate", events_text)
+        self.assertIn("no_healthy_alternate default repatriate", history)
+        self.assertNotIn("no_healthy_alternate default repatriate", events_text)
         for msg in messages[1:]:
+            if msg == "no_healthy_alternate default repatriate":
+                continue
             self.assertIn(msg, history)
             self.assertIn(msg, events_text)
         # Persistent events.log remains bounded to 200 lines.
@@ -2753,12 +3101,31 @@ class CommitTests(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.apply_calls(), ["start_shunt_hot"])
 
-    def test_unloaded_destination_requires_48m(self):
+    def test_unloaded_destination_requires_64m(self):
         plan = [self.line("failover", "gcloud_iap", "19", "id_19", "8", "id_8", to_loaded="0")]
-        self.h.meminfo.write_text("MemAvailable:   30000 kB\n")
+        self.h.meminfo.write_text("MemAvailable:   56000 kB\n")
         r = self.execute(plan)
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
         self.assertIn("commit_skip_precondition_memory", self.h.events.read_text())
+        self.h.meminfo.write_text("MemAvailable:   70000 kB\n")
+        r2 = self.execute(plan)
+        self.assertEqual(r2.returncode, 0, r2.stdout + r2.stderr)
+        self.assertEqual(self.apply_calls(), ["start_shunt_hot"])
+
+    def test_commit_respects_primary_and_legacy_hold_under_lock(self):
+        plan = [self.line("failover", "gcloud_iap", "19", "id_19", "13", "id_13", to_loaded="1")]
+        (self.h.state / "hold").touch()
+        r = self.execute(plan)
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("commit_skip_precondition_hold", self.h.events.read_text())
+        self.assertEqual(self.apply_calls(), [])
+        (self.h.state / "hold").unlink()
+        legacy = self.h.root / "legacy-commit-hold"
+        legacy.mkdir()
+        (legacy / "hold").touch()
+        r2 = self.execute(plan, extra_env={"SG_LEGACY_STATE": str(legacy)})
+        self.assertEqual(r2.returncode, 2, r2.stdout + r2.stderr)
+        self.assertEqual(self.apply_calls(), [])
 
 
 
@@ -2776,7 +3143,7 @@ class MonitorTests(unittest.TestCase):
             p["global"]["candidate_scan_interval_sec"] = 1000000
         self.h.write_policy(policy)
         (self.h.state / "last_candidate_scan").write_text("6000\n")
-        self.h.env["MOCK_PROBE_RESULTS"] = json.dumps({"11:fast": [[1, 0], [1, 0], [1, 0]]})
+        self.h.env["MOCK_PROBE_RESULTS"] = json.dumps({"11:default_full": [[1, 0], [1, 0], [1, 0]]})
 
     def monitor(self, action="auto", extra=None):
         env = {"SG_TICK": "full"}
@@ -3032,25 +3399,61 @@ fi
         self.assertEqual(r.returncode, 0)
         self.assertFalse((self.root / "starts").exists())
 
-    def test_hard_rss_recycles_and_enforces_cooldown(self):
-        self._set_proc(100, 100000)
+    def test_hard_rss_and_hard_mem_tightened_thresholds(self):
+        self._set_proc(100, 74000)  # >= 72 MiB (73728 kB)
         r = self._run_guard(extra_env={"FAKE_HOUR": "14"})
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertTrue((self.root / "starts").exists())
-        self.assertIn("anytls_recycled reason=hard_rss old_rss=100000kB new_rss=4096kB",
+        self.assertIn("anytls_recycled reason=hard_rss old_rss=74000kB new_rss=4096kB",
                       (self.state / "history").read_text())
-        self._set_proc(200, 100000)
+        self._set_proc(200, 74000)
         r2 = self._run_guard(extra_env={"FAKE_HOUR": "14"})
         self.assertEqual(r2.returncode, 0)
         self.assertEqual((self.root / "starts").read_text().split(), ["started"])
 
-    def test_quiet_hour_soft_rss_only_in_window(self):
-        self._set_proc(100, 70000)
+        # hard_mem < 44 MiB (45056 kB) with RSS >= 40 MiB (40960 kB)
+        (self.state / "anytls_recycled").unlink(missing_ok=True)
+        (self.root / "starts").unlink(missing_ok=True)
+        (self.proc / "meminfo").write_text("MemAvailable:   44000 kB\n")
+        self._set_proc(100, 42000)
+        r3 = self._run_guard(extra_env={"FAKE_HOUR": "14"})
+        self.assertEqual(r3.returncode, 0, r3.stderr)
+        self.assertTrue((self.root / "starts").exists())
+        self.assertIn("reason=hard_mem", (self.state / "history").read_text())
+
+    def test_quiet_hour_soft_rss_only_in_03_04_window(self):
+        self._set_proc(100, 42000)  # >= 40 MiB (40960 kB)
         self.assertEqual(self._run_guard(extra_env={"FAKE_HOUR": "15"}).returncode, 0)
         self.assertFalse((self.root / "starts").exists())
-        self.assertEqual(self._run_guard(extra_env={"FAKE_HOUR": "04"}).returncode, 0)
+        self.assertEqual(self._run_guard(extra_env={"FAKE_HOUR": "03"}).returncode, 0)
         self.assertTrue((self.root / "starts").exists())
         self.assertIn("reason=quiet_rss", (self.state / "history").read_text())
+        (self.state / "anytls_recycled").unlink(missing_ok=True)
+        (self.root / "starts").unlink(missing_ok=True)
+        self._set_proc(100, 42000)
+        self.assertEqual(self._run_guard(extra_env={"FAKE_HOUR": "04"}).returncode, 0)
+        self.assertTrue((self.root / "starts").exists())
+
+    def test_stale_webtest_pid_allows_recycle_live_blocks(self):
+        wpf = self.root / "webtest.pid"
+        (self.root / "webtest.lock").touch()
+        write_exec(self.bin / "kill", f"""#!/bin/sh
+if [ "$1" = "-0" ]; then
+    if [ "$2" = "99999" ]; then exit 1; fi
+    if [ "$2" = "88888" ]; then exit 0; fi
+    test -e "{self.root}/alive"
+else
+    echo "$*" >> "{self.root}/kills"
+    rm -f "{self.root}/alive"
+fi
+""")
+        self._set_proc(100, 80000)
+        wpf.write_text("88888\n")
+        self.assertEqual(self._run_guard(extra_env={"FAKE_HOUR": "14", "SG_WEBTEST_PID": str(wpf)}).returncode, 0)
+        self.assertFalse((self.root / "starts").exists())
+        wpf.write_text("99999\n")
+        self.assertEqual(self._run_guard(extra_env={"FAKE_HOUR": "14", "SG_WEBTEST_PID": str(wpf)}).returncode, 0)
+        self.assertTrue((self.root / "starts").exists())
 
     def test_pending_webtest_disabled_and_mode_gates(self):
         # pending hot-reload transaction blocks respawn

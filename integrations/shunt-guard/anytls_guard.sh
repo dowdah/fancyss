@@ -14,15 +14,39 @@ pid_file=${SG_ANYTLS_PID:-/var/run/anytls_shunt.pid}
 md5_file=${SG_ANYTLS_MD5:-/tmp/anytls_shunt.md5}
 pending=${SG_PENDING_FILE:-/var/run/fancyss-shunt-hot/pending}
 webtest_lock=${SG_WEBTEST_LOCK:-/tmp/webtest.lock}
+webtest_pid_file=${SG_WEBTEST_PID:-/tmp/webtest.pid}
 proc_root=${SG_PROC_ROOT:-/proc}
-soft_rss_kb=${SG_SOFT_RSS_KB:-65536}
+soft_rss_kb=${SG_SOFT_RSS_KB:-40960}
 soft_mem_kb=${SG_SOFT_MEM_KB:-61440}
 soft_min_rss_kb=${SG_SOFT_MIN_RSS_KB:-32768}
-hard_rss_kb=${SG_HARD_RSS_KB:-98304}
-hard_mem_kb=${SG_HARD_MEM_KB:-36864}
-hard_min_rss_kb=${SG_HARD_MIN_RSS_KB:-49152}
-quiet_hour=${SG_QUIET_HOUR:-04}
+hard_rss_kb=${SG_HARD_RSS_KB:-73728}
+hard_mem_kb=${SG_HARD_MEM_KB:-45056}
+hard_min_rss_kb=${SG_HARD_MIN_RSS_KB:-40960}
+quiet_hours=${SG_QUIET_HOURS:-${SG_QUIET_HOUR:-03,04}}
 cooldown=${SG_RECYCLE_COOLDOWN:-1800}
+
+in_quiet_hour(){
+    case ",$quiet_hours," in
+        *",$1,"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+webtest_active(){
+    local wpid=""
+    [ -e "$webtest_lock" ] || return 1
+    if [ -s "$webtest_pid_file" ]; then
+        wpid=$(cat "$webtest_pid_file" 2>/dev/null || true)
+        case "$wpid" in
+            ''|*[!0-9]*) return 0 ;;
+            *)
+                if ! kill -0 "$wpid" 2>/dev/null; then
+                    return 1
+                fi
+                ;;
+        esac
+    fi
+    return 0
+}
 
 clock(){ cut -d. -f1 "$proc_root/uptime"; }
 mem_avail(){ awk '/MemAvailable:/{print $2}' "$proc_root/meminfo" 2>/dev/null || echo 0; }
@@ -170,7 +194,7 @@ if [ -z "$pid" ]; then
 fi
 
 # Never proactively recycle while a transfer hold or webtest is active.
-[ ! -e "$state/hold" ] && [ ! -e "$legacy_state/hold" ] && [ ! -e "$webtest_lock" ] || exit 0
+[ ! -e "$state/hold" ] && [ ! -e "$legacy_state/hold" ] && ! webtest_active || exit 0
 last=$(get anytls_recycled)
 if [ "$last" -gt 0 ] && [ $((now - last)) -lt "$cooldown" ]; then
     exit 0
@@ -184,9 +208,9 @@ if [ "$rss_kb" -ge "$hard_rss_kb" ]; then
     reason=hard_rss
 elif [ "$mem_kb" -lt "$hard_mem_kb" ] && [ "$rss_kb" -ge "$hard_min_rss_kb" ]; then
     reason=hard_mem
-elif [ "$hh" = "$quiet_hour" ] && [ "$rss_kb" -ge "$soft_rss_kb" ]; then
+elif in_quiet_hour "$hh" && [ "$rss_kb" -ge "$soft_rss_kb" ]; then
     reason=quiet_rss
-elif [ "$hh" = "$quiet_hour" ] && [ "$mem_kb" -lt "$soft_mem_kb" ] && [ "$rss_kb" -ge "$soft_min_rss_kb" ]; then
+elif in_quiet_hour "$hh" && [ "$mem_kb" -lt "$soft_mem_kb" ] && [ "$rss_kb" -ge "$soft_min_rss_kb" ]; then
     reason=quiet_mem
 else
     exit 0
@@ -194,7 +218,7 @@ fi
 
 exec 5>"$lock_file"
 flock -n 5 || exit 0
-[ ! -e "$pending" ] && [ ! -e "$state/hold" ] && [ ! -e "$legacy_state/hold" ] && [ ! -e "$webtest_lock" ] || exit 0
+[ ! -e "$pending" ] && [ ! -e "$state/hold" ] && [ ! -e "$legacy_state/hold" ] && ! webtest_active || exit 0
 xray_before=$(pidof xray 2>/dev/null || true)
 stop_old "$pid"
 start_sidecar || { log_event "anytls_recycle_failed reason=$reason old_rss=${rss_kb}kB"; exit 1; }

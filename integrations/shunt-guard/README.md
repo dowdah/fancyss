@@ -75,7 +75,7 @@
 ## 运行态与可观测性
 
 - RAM：`/tmp/fss-shunt-guard/`（`catalog.json`、`plan.tsv`、`targets/<target>/*`、`nodes/<identity>/*`、`history`、`candidate_cursor`、`last_verify_diff`），重启即清空。
-- 持久：`/jffs/scripts/shunt-guard/events.log`（最近 200 行；仅切换、回滚、推荐、失败、`anytls_*`、`held` 等事件；`no_healthy_alternate <target> night_migrate` 与 `no_healthy_alternate <target> repatriate` 只写 RAM `history`，不进入 `events.log`）。
+- 持久：`/jffs/scripts/shunt-guard/events.log`（最近 200 行；仅切换、回滚、推荐、失败、`anytls_*`、`held` 等事件；`no_healthy_alternate <target> night_migrate|repatriate` 与 `failed_admit <target> <id> rc=3 night_migrate|repatriate` 只写 RAM `history`，不进入 `events.log`）。
 - 手动：`/bin/sh /jffs/scripts/shunt-guard/monitor.sh status | observe | plan | probe <id> <profile>`；`plan` 仅对 `mode=auto` 目标生成 `plan.tsv` 预览（不写 pending/DBus、不调用 commit）；`touch /tmp/fss-shunt-guard/hold` 进入轻量只读 `held` 模式（Phase 1 同时尊重旧 `/tmp/fss-gcloud-quality/hold`，可用 `SG_LEGACY_STATE` 覆盖路径）；`touch /jffs/scripts/shunt-guard/disabled` 跨重启停用。
 - 共存门禁：`monitor.sh auto` 在仍有任意目标 `mode=auto` 且 `cru l` 含旧 `#fss_gcloud_quality#` 时记录 `legacy_gcloud_conflict` 并退出（不写 DBus）；`observe` 不受影响。
 - 测试可覆盖环境：`SG_STATE`、`SG_POLICY`、`SG_XRAY`、`SG_SIDECAR`、`SG_LOCK`、`SG_HOT_STATE`、`SG_PENDING_FILE`、`SG_WEBTEST_LOCK`、`SG_SS_CONFIG`、`SG_NODE_TOOL`、`SG_PROBE_PORT`、`SG_ANYTLS_BIN`、`SG_UPTIME`、`SG_MEMINFO`、`SG_PERSIST_LOG`、`SG_PATH`、`SG_HOUR`、`SG_MINUTE`、`SG_TICK`、`SG_NOW_MS`、`SG_CRON_MINUTES`、`SG_LEGACY_DEST`、`SG_CRONTAB_DIR` 等。

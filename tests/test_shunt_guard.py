@@ -2197,6 +2197,27 @@ class RepatriateTests(PolicyEvalBase):
         self.eval()
         self.assertEqual(self.target_state("default", "repatriate_eff_after"), "7200")
 
+    def test_repatriate_slow_failed_admit_stays_in_history_only_while_hard_persists(self):
+        self.probes({"8:default_full": [[0, 3000]], "10:default_full": [[3, 60000]],
+                     "11:default_full": [[1, 0]]})
+        self.at(9600)
+        plan = self.eval()
+        self.assertEqual(plan, [])
+        history = self.h.history()
+        events_text = self.h.events.read_text() if self.h.events.exists() else ""
+        self.assertIn("failed_admit default 10 rc=3 repatriate", history)
+        self.assertNotIn("failed_admit default 10 rc=3 repatriate", events_text)
+        self.assertEqual(
+            (self.h.state / "nodes" / "id_10" / "quarantine_until").read_text().strip(),
+            "11400",
+        )
+        self.assertIn("failed_admit default 11 rc=1 repatriate", history)
+        self.assertIn("failed_admit default 11 rc=1 repatriate", events_text)
+        self.assertEqual(
+            (self.h.state / "nodes" / "id_11" / "quarantine_until").read_text().strip(),
+            "11400",
+        )
+
     def test_current_already_tier1_is_not_repatriated(self):
         self.set_default("10", "id_10")
         self.at(9600)
@@ -2462,36 +2483,49 @@ sys.stdout.write(db.get(sys.argv[2], "") if len(sys.argv) > 2 else "")
             "no_healthy_alternate gcloud_iap failover",
             "no_healthy_alternate default upgrade",
             "no_healthy_alternate default repatriate",
+            "failed_admit default 10 rc=3 night_migrate",
+            "failed_admit default 10 rc=3 repatriate",
+            "failed_admit default 11 rc=1 repatriate",
+            "failed_admit default 11 rc=1 night_migrate",
+            "failed_admit default 10 rc=3 failover",
+            "failed_admit default 10 rc=3 upgrade",
             "committed night_migrate default 11->10",
             "failed_verify unmanaged_rules_changed gcloud_iap:13->10",
             "rolled_back gcloud_iap:13->10",
         ]
+        ram_only = {
+            "no_healthy_alternate default night_migrate",
+            "no_healthy_alternate default repatriate",
+            "failed_admit default 10 rc=3 night_migrate",
+            "failed_admit default 10 rc=3 repatriate",
+        }
         code = "; ".join(f'sg_log "{m}"' for m in messages)
         r = subprocess.run(["/bin/sh", "-c", f'. "{ROOT}/lib.sh"; {code}'],
                            env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         history = (self.root / "state" / "history").read_text()
         events_text = events.read_text()
-        self.assertIn("no_healthy_alternate default night_migrate", history)
-        self.assertNotIn("no_healthy_alternate default night_migrate", events_text)
-        self.assertIn("no_healthy_alternate default repatriate", history)
-        self.assertNotIn("no_healthy_alternate default repatriate", events_text)
-        for msg in messages[1:]:
-            if msg == "no_healthy_alternate default repatriate":
+        for msg in ram_only:
+            self.assertIn(msg, history)
+            self.assertNotIn(msg, events_text)
+        for msg in messages:
+            if msg in ram_only:
                 continue
             self.assertIn(msg, history)
             self.assertIn(msg, events_text)
         # Persistent events.log remains bounded to 200 lines.
         self.assertLessEqual(len(events_text.splitlines()), 200)
-        # RAM history remains bounded to 100 lines even under repeated night noise.
+        # RAM history remains bounded to 100 lines even under repeated night/repatriate noise.
         loop = ('i=0; while [ "$i" -lt 120 ]; do '
-                'sg_log "no_healthy_alternate default night_migrate"; i=$((i+1)); done')
+                'sg_log "no_healthy_alternate default night_migrate"; '
+                'sg_log "failed_admit default 10 rc=3 repatriate"; '
+                'i=$((i+1)); done')
         r = subprocess.run(["/bin/sh", "-c", f'. "{ROOT}/lib.sh"; {loop}'],
                            env=env, capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         history_path = self.root / "state" / "history"
         self.assertEqual(len(history_path.read_text().splitlines()), 100)
-        # Repeated night noise never reached events.log.
+        # Repeated night/repatriate noise never reached events.log.
         self.assertEqual(events.read_text(), events_text)
 
 
@@ -3511,6 +3545,29 @@ fi
         self._set_proc(100, 8192)
         r = self._run_guard("status")
         self.assertIn("state=alive pid=100 rss_kb=8192", r.stdout)
+
+    def test_log_event_retains_200_lines_in_events_log(self):
+        events = self.root / "events.log"
+        events.write_text("".join(f"line-{i:03d}\n" for i in range(1, 181)))
+        r = self._run_guard()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = events.read_text().splitlines()
+        self.assertEqual(len(lines), 181)
+        self.assertEqual(lines[0], "line-001")
+        self.assertIn("anytls_respawned", lines[-1])
+        self.assertEqual(list(self.root.glob("events.log.new.*")), [])
+
+        events.write_text("".join(f"line-{i:03d}\n" for i in range(1, 211)))
+        (self.root / "pids").write_text("")
+        self.pid_file.write_text("")
+        r2 = self._run_guard()
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        lines2 = events.read_text().splitlines()
+        self.assertEqual(len(lines2), 200)
+        self.assertEqual(lines2[0], "line-012")
+        self.assertNotIn("line-011", lines2)
+        self.assertIn("anytls_respawned", lines2[-1])
+        self.assertEqual(list(self.root.glob("events.log.new.*")), [])
 
 
 class BootScheduleTests(unittest.TestCase):

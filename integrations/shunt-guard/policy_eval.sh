@@ -593,7 +593,7 @@ attempt_action() { # target action live_id live_ident actionable [force_removed]
         fi
         if [ "$PROBE_RC" != 0 ]; then
             n_put "$cident" quarantine_until "$((now + quarantine_sec))"
-            sg_log "failed_admit $t $cid rc=$PROBE_RC"
+            sg_log "failed_admit $t $cid rc=$PROBE_RC $act"
             continue
         fi
         # Rehabilitation: passing all admission rounds immediately clears quarantine.

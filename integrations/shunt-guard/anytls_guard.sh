@@ -129,11 +129,11 @@ log_event(){
     mem=$(mem_avail)
     mkdir -p "$state"
     echo "$now $*" >> "$state/history"
-    tail -100 "$state/history" > "$state/history.new" && mv "$state/history.new" "$state/history"
+    tail -100 "$state/history" > "$state/history.new.$$" && mv "$state/history.new.$$" "$state/history"
     pdir=${persist%/*}
     if [ -d "$pdir" ] && [ -w "$pdir" ]; then
         echo "$(date '+%Y-%m-%d %H:%M:%S') up=$now mem=${mem}kB $*" >> "$persist"
-        tail -100 "$persist" > "$persist.new" && mv "$persist.new" "$persist"
+        tail -200 "$persist" > "$persist.new.$$" && mv "$persist.new.$$" "$persist"
     fi
     logger -t shunt-guard "$*" >/dev/null 2>&1 || :
 }
